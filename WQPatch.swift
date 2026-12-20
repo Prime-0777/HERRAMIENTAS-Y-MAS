@@ -1509,7 +1509,7 @@ enum WQPatchTransaction {
                 try writeJournal(&journal, to: journalURL)
                 try afterDirectoryCreate?(index)
             }
-            try verifyDirectoryPlan(journal, roots: roots, allowUncreated: false)
+            try verifyDirectoryPlan(journal, roots: roots, allowRemovedOwned: false)
             for (index, record) in records.enumerated() {
                 try beforeWrite?(index)
                 guard let bundleID = record.bundleID,
@@ -3523,7 +3523,7 @@ enum WQPatchTransaction {
     }
 
     private static func validateJournalEntryCounts(_ journal: Journal) throws {
-        let counts = [
+        let counts: [Int] = [
             journal.records.count,
             journal.createdDirectories.count,
             journal.restoreAttempts?.count ?? 0,
