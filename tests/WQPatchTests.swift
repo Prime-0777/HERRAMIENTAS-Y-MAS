@@ -357,10 +357,14 @@ private enum WQPatchTests {
             ]
 
             for (name, isPrivate, password, expectedExtension) in cases {
+                let now = Date()
                 let project = WQPatchProject(
+                    id: UUID(),
                     name: name,
                     author: "Test Author",
                     isPrivate: isPrivate,
+                    createdAt: now,
+                    updatedAt: now,
                     bundleIdentifiers: bundleIDs,
                     directories: [],
                     rules: []
@@ -418,8 +422,14 @@ private enum WQPatchTests {
                 )
             }
 
+            let now = Date()
             let emptyProject = WQPatchProject(
+                id: UUID(),
                 name: "Empty Draft",
+                author: "Test Author",
+                isPrivate: false,
+                createdAt: now,
+                updatedAt: now,
                 bundleIdentifiers: bundleIDs,
                 directories: [],
                 rules: []
@@ -664,7 +674,7 @@ private enum WQPatchTests {
             let publicSource = directory.appendingPathComponent("public.3105pass")
             try publicPackage.write(to: publicSource)
             try expectFailure("normal public package cannot masquerade as protected .3105pass") {
-                try WQPatchPackageStore.importPackage(
+                _ = try WQPatchPackageStore.importPackage(
                     from: publicSource,
                     password: nil,
                     into: importedRoot
@@ -3355,6 +3365,10 @@ private enum WQPatchTests {
 
     private static func testJournalKeyStoreFailuresRemainDistinct() throws {
 #if WQPATCH_TESTING
+        defer {
+            WQPatchTransaction.setTestJournalKeyStore(nil)
+            WQPatchTransaction.setTestJournalIntegrityKey(testIntegrityKey)
+        }
         try withTemporaryDirectory { directory in
             let root = directory.appendingPathComponent("container", isDirectory: true)
             let backups = directory.appendingPathComponent("backups", isDirectory: true)
@@ -3407,12 +3421,6 @@ private enum WQPatchTests {
                 writeErrorStore.counts.creates == 1,
                 "failed key creation is not hidden or retried as a successful Apply"
             )
-            WQPatchTransaction.setTestJournalKeyStore(nil)
-            WQPatchTransaction.setTestJournalIntegrityKey(testIntegrityKey)
-        }
-        defer {
-            WQPatchTransaction.setTestJournalKeyStore(nil)
-            WQPatchTransaction.setTestJournalIntegrityKey(testIntegrityKey)
         }
 #endif
     }
