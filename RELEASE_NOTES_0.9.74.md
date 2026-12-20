@@ -1,0 +1,43 @@
+> **Requires:** iOS 15.0 or later (Shortcuts actions: iOS 16). iOS 26 and iOS 27 up to 27.3 beta 1 use worse_query when the signature has an App Group, and hotd0g otherwise; iOS 15 to 18 and iOS 27.3 beta 2+ use hotd0g.
+> **hotd0g needs:** no special entitlement, but the signature must have an application-identifier (needed at least on iOS 16 and 17): with TrollStore or TrollStore Lite, install **WQFiles-trollstore.tipa**, not WQFiles.ipa. On iOS 18 and iOS 27 it needs a FileProvider carrier. See [Signing: hotd0g](https://github.com/kolbicz/WQFiles#signing-hotd0g-ios-161718).
+
+
+# Worse Query Files 0.9.74
+
+Search results now work like a folder, with details, sorting and the Icons view, and a folder's search field can search its subfolders. Go to Path suggests folders as you type. Several items can be copied at once, and sizes count the space a file really takes. On the iPhone Duo, WQ Files fills the whole open screen.
+
+## New
+
+- **Search subfolders from the search field (#112):** tap a folder's search field and choose **This Folder** or **Subfolders**. With Subfolders, type a name and tap Search to search everything below. The choice is remembered.
+- **Search results like a folder (#112):** in **Search Inside Folders** and **Largest Files**:
+  - Each result shows its size, kind and date, with the folder it's in below.
+  - ••• › **List** or **Icons**, and **Thumbnails**, the same setting as in folders.
+  - ••• › **Sort By**, in the same order as folders. Largest Files stays largest first.
+- **Copy several items (#112):** in Select, **Copy** sits next to Move, in folders and in search results. Open the destination and tap **Copy Here**. Anything moved or changed after you selected it is skipped and named, and the rest is copied. A name that's taken gets "Name 2".
+- **Path suggestions in Go to Path (#108):** as you type, matching folders and files appear under the field. Tap a folder to continue into it, like Tab in a shell, or a file to complete the path. Hidden entries appear once you type a dot. Where iOS won't list a folder, such as /private or /private/var, the folders on the way to the places WQ Files knows are suggested instead.
+- **Share Names / Share Paths:** in Select, share the selected names (in a folder) or full paths (in search results) as text, through AirDrop, Messages or Copy.
+
+## Changed
+
+- **Sizes count the space on disk (#110):** folder sizes, Apps, the Cache Cleaner and Largest Files count what a file takes on disk, as iOS Settings does. A sparse file, such as a disk image, no longer counts at its full length: its row shows "(… on disk)", and **Get Info** has an **On Disk** line.
+- **Sort By:** the direction is a choice of its own, such as **A–Z / Z–A**, **Newest / Oldest first** or **Largest / Smallest first**, instead of tapping the selected sort again.
+- **iPhone Duo (#111):** WQ Files fills the whole open screen, without the black bars or the strip on the right. iOS 27 sizes an app by the SDK its binary names; the build now names SDK 27.1. Nothing changes on other devices or on iOS 15 to 18.
+
+## Fixed
+
+- **Media controls opened WQ Files:** after a video or song played in WQ Files, tapping the media controls in the Dynamic Island, on the Lock Screen or in Control Center could open WQ Files, even after it was quit. The player now gives the audio back to other apps when it closes.
+
+## Translations
+
+- Everything new is translated in every language.
+
+## Docs
+
+- README: users report hotd0g working on iOS 27.3 and 27.4 beta 1 (#105).
+- README, Build and signing: how the build names SDK 27.1 while built with Xcode 26.
+
+## Credit
+
+hhh2210 found why the iPhone Duo's open screen was letterboxed, worked out the SDK version that fixes it, and tested the fix on a real Duo ([#111](https://github.com/kolbicz/WQFiles/pull/111)).
+
+Sandbox escapes: worse_query by forcequit ([@forcequitOS](https://x.com/forcequitOS)) and hotd0g by lost ([@lost_fnm](https://x.com/lost_fnm)), both GPL-3.0-or-later.

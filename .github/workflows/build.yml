@@ -1,0 +1,38 @@
+name: Build WQFiles IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Compile WQFiles for iOS
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Download project
+        uses: actions/checkout@v4
+
+      - name: Check Apple build tools
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          swift --version
+
+      - name: Build IPA
+        run: |
+          bash build.sh
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: WQFiles-IPA
+          path: WQFiles.ipa
+          if-no-files-found: error
+          retention-days: 7
