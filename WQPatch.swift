@@ -98,8 +98,9 @@ private enum WQPatchCodec {
 
     static func randomData(_ count: Int) throws -> Data {
         var data = Data(count: count)
-        let status = data.withUnsafeMutableBytes { bytes in
-            SecRandomCopyBytes(kSecRandomDefault, count, bytes.baseAddress)
+        let status = data.withUnsafeMutableBytes { bytes -> OSStatus in
+            guard let baseAddress = bytes.baseAddress else { return errSecParam }
+            return SecRandomCopyBytes(kSecRandomDefault, count, baseAddress)
         }
         guard status == errSecSuccess else { throw WQPatchError.cannotCreate }
         return data
@@ -374,7 +375,12 @@ public final class WQPatchManager: NSObject {
                 "projectID": project.id.uuidString,
                 "displayName": project.name
             ] as [String : Any]
-            try (manifest as NSDictionary).write(to: workspace.appendingPathComponent(".3105-project.plist"), atomically: true)
+            guard (manifest as NSDictionary).write(
+                to: workspace.appendingPathComponent(".3105-project.plist"),
+                atomically: true
+            ) else {
+                throw WQPatchError.cannotCreate
+            }
 
             let packageURL = root.appendingPathComponent(safeName + ".3105", isDirectory: false)
             let packageData = try WQPatchCodec.encode(project: project, password: password.isEmpty ? nil : password)
@@ -425,7 +431,12 @@ public final class WQPatchManager: NSObject {
                 try rule.replacementData.write(to: target, options: .atomic)
                 record.append(["relativePath": relative, "existed": existed])
             }
-            try (record as NSArray).write(to: backupRoot.appendingPathComponent("manifest.plist"), atomically: true)
+            guard (record as NSArray).write(
+                to: backupRoot.appendingPathComponent("manifest.plist"),
+                atomically: true
+            ) else {
+                throw WQPatchError.cannotCreate
+            }
             return true
         } catch let caughtError {
             error?.pointee = NSError(domain: "WQPatch", code: 2,
