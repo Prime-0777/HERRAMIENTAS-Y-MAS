@@ -23,6 +23,7 @@ TEST_TIMEOUT=${WQ_TEST_TIMEOUT:-900}
 # It runs in a process group of its own, and the whole group is killed, so a
 # child it started (zip, python, a helper) can't outlive the limit.
 run_bounded() {
+    WQ_RUN_TIMED_OUT=0
     local limit=$1
     shift
     local fired
@@ -47,6 +48,7 @@ run_bounded() {
     wait "$watchdog" 2>/dev/null || true
     if [[ -e "$fired" ]]; then
         rm -f -- "$fired"
+        WQ_RUN_TIMED_OUT=1
         return 124
     fi
     return "$status"
@@ -54,6 +56,10 @@ run_bounded() {
 
 compile_run() {
     local name=$1
+    local run_limit=$TEST_TIMEOUT
+    if [[ "$name" == WQScanInodeCheckpointTests || "$name" == WQScanRecoveryTests ]]; then
+        run_limit=${WQ_SCAN_TEST_TIMEOUT:-120}
+    fi
     shift
     printf '\n== %s ==\n' "$name"
     xcrun --sdk macosx clang -fobjc-arc -fmodules -fmodules-cache-path="$OUT/modules-macos" \
@@ -69,11 +75,15 @@ compile_run() {
     if [[ -n "$ASAN_FLAG" && "$name" == WQCrashTests ]]; then
         run_env=(env "ASAN_OPTIONS=$ASAN_OPTIONS:handle_segv=0:handle_sigbus=0:handle_abort=0:handle_sigill=0:handle_sigfpe=0")
     fi
-    run_bounded "$TEST_TIMEOUT" ${run_env[@]+"${run_env[@]}"} "$OUT/$name" > "$OUT/$name-run.log" 2>&1 || status=$?
+    run_bounded "$run_limit" ${run_env[@]+"${run_env[@]}"} "$OUT/$name" > "$OUT/$name-run.log" 2>&1 || status=$?
     if [[ $status -ne 0 ]]; then
         cat "$OUT/$name-run.log" >&2
-        if [[ $status -eq 124 ]]; then
-            echo "TIMEOUT: $name did not finish within ${TEST_TIMEOUT}s (last phase above)" >&2
+        local last_output
+        last_output=$(tail -n 1 "$OUT/$name-run.log")
+        if [[ "$WQ_RUN_TIMED_OUT" == 1 ]]; then
+            echo "TIMEOUT: $name exceeded ${run_limit}s; last phase/output: ${last_output:-<no output>} (runner status 124)" >&2
+        else
+            echo "FAIL: $name exited with status $status; last phase/output: ${last_output:-<no output>}" >&2
         fi
         return 1
     fi
@@ -111,9 +121,14 @@ compile_run WQLaunchServicesTests -DWQ_LS_TESTING WQLaunchServices.m WQLocalizat
 printf '\n== WQLocalizationTests (runtime, all languages) ==\n'
 localization_status=0
 run_bounded "$TEST_TIMEOUT" tests/run_localization_tests.sh > "$OUT/localization-runtime.log" 2>&1 || localization_status=$?
+localization_timed_out=$WQ_RUN_TIMED_OUT
 if [[ $localization_status -ne 0 ]]; then
     cat "$OUT/localization-runtime.log" >&2
-    [[ $localization_status -eq 124 ]] && echo "TIMEOUT: localization tests did not finish within ${TEST_TIMEOUT}s" >&2
+    if [[ "$localization_timed_out" == 1 ]]; then
+        echo "TIMEOUT: localization tests exceeded ${TEST_TIMEOUT}s; last output: $(tail -n 1 "$OUT/localization-runtime.log")" >&2
+    else
+        echo "FAIL: localization tests exited with status $localization_status" >&2
+    fi
     exit 1
 fi
 tail -1 "$OUT/localization-runtime.log"
@@ -121,17 +136,27 @@ tail -1 "$OUT/localization-runtime.log"
 printf '\n== Python release and static UI checks ==\n'
 python_status=0
 run_bounded "$TEST_TIMEOUT" python3 -m unittest discover -s tests -p 'test_*.py' -v > "$OUT/python-tests.log" 2>&1 || python_status=$?
+python_timed_out=$WQ_RUN_TIMED_OUT
 if [[ $python_status -ne 0 ]]; then
     cat "$OUT/python-tests.log" >&2
-    [[ $python_status -eq 124 ]] && echo "TIMEOUT: Python tests did not finish within ${TEST_TIMEOUT}s" >&2
+    if [[ "$python_timed_out" == 1 ]]; then
+        echo "TIMEOUT: Python tests exceeded ${TEST_TIMEOUT}s; last output: $(tail -n 1 "$OUT/python-tests.log")" >&2
+    else
+        echo "FAIL: Python tests exited with status $python_status" >&2
+    fi
     exit 1
 fi
 tail -5 "$OUT/python-tests.log"
 browser_status=0
 run_bounded "$TEST_TIMEOUT" python3 tests/browser_ui_regressions.py > "$OUT/browser-ui.log" 2>&1 || browser_status=$?
+browser_timed_out=$WQ_RUN_TIMED_OUT
 cat "$OUT/browser-ui.log"
 if [[ $browser_status -ne 0 ]]; then
-    [[ $browser_status -eq 124 ]] && echo "TIMEOUT: browser UI checks did not finish within ${TEST_TIMEOUT}s" >&2
+    if [[ "$browser_timed_out" == 1 ]]; then
+        echo "TIMEOUT: browser UI checks exceeded ${TEST_TIMEOUT}s; last output: $(tail -n 1 "$OUT/browser-ui.log")" >&2
+    else
+        echo "FAIL: browser UI checks exited with status $browser_status" >&2
+    fi
     exit 1
 fi
 

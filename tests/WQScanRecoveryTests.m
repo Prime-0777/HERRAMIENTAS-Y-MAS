@@ -3,6 +3,7 @@
 #import "../WQAccess.m"
 #import "../WQScanTask.h"
 #include <stdlib.h>
+#include <signal.h>
 SecTaskRef SecTaskCreateFromSelf(CFAllocatorRef allocator) { (void)allocator; return NULL; }
 CFTypeRef SecTaskCopyValueForEntitlement(SecTaskRef task, CFStringRef entitlement, CFErrorRef *error)
 { (void)task; (void)entitlement; (void)error; return NULL; }
@@ -10,14 +11,37 @@ static void check(BOOL ok, NSString *name)
 {
     if (!ok) { fprintf(stderr, "FAIL: %s\n", name.UTF8String); exit(1); }
     printf("PASS: %s\n", name.UTF8String);
+    fflush(stdout);
 }
+
+static BOOL waitForChild(NSTask *task, NSString *mode)
+{
+    dispatch_semaphore_t exited = dispatch_semaphore_create(0);
+    task.terminationHandler = ^(NSTask *__unused terminatedTask) { dispatch_semaphore_signal(exited); };
+    if (dispatch_semaphore_wait(exited, dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC)) == 0) return YES;
+
+    fprintf(stderr, "TIMEOUT: recovery child mode=%s exceeded 45 seconds; sending TERM\n", mode.UTF8String);
+    fflush(stderr);
+    if (task.isRunning) [task terminate];
+    if (dispatch_semaphore_wait(exited, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) != 0) {
+        pid_t processID = task.processIdentifier;
+        if (task.isRunning && processID > 0) kill(processID, SIGKILL);
+        [task waitUntilExit];
+    }
+    return NO;
+}
+
 static void child(NSString *mode, NSString *base, int expected)
 {
     NSTask *task = [NSTask new];
     task.executableURL = [NSURL fileURLWithPath:NSProcessInfo.processInfo.arguments[0]];
     task.arguments = @[mode, base];
+    fprintf(stderr, "PHASE: launch recovery child mode=%s expected-status=%d\n", mode.UTF8String, expected);
+    fflush(stderr);
     check([task launchAndReturnError:nil], @"launch isolated recovery process");
-    [task waitUntilExit];
+    check(waitForChild(task, mode), [NSString stringWithFormat:@"recovery child mode %@ exits within limit", mode]);
+    fprintf(stderr, "PHASE: recovery child mode=%s exited status=%d\n", mode.UTF8String, task.terminationStatus);
+    fflush(stderr);
     check(task.terminationStatus == expected, [@"child exit: " stringByAppendingString:mode]);
 }
 int main(int argc, const char *argv[])
@@ -25,6 +49,8 @@ int main(int argc, const char *argv[])
     @autoreleasepool {
         if (argc > 2) {
             NSString *mode = @(argv[1]), *base = @(argv[2]);
+            fprintf(stderr, "PHASE: recovery child executing mode=%s\n", mode.UTF8String);
+            fflush(stderr);
             if ([mode isEqual:@"measure-crash"]) {
                 __block NSUInteger steps = 0;
                 wq_measure_tree_resumable(base, @"recovery", @"job1", nil, NULL, ^(void (^work)(void)) {
