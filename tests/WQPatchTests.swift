@@ -2780,7 +2780,7 @@ private enum WQPatchTests {
                 directories: [makeDirectory("Library/Created")],
                 rules: []
             )
-            _ = try WQPatchTransaction.apply(
+            let receipt = try WQPatchTransaction.apply(
                 project: project,
                 containerRoot: root,
                 backupRoot: backups
@@ -2798,6 +2798,25 @@ private enum WQPatchTests {
             try check(
                 child.terminationReason == .exit && child.terminationStatus == 91,
                 "child stopped after atomically moving a directory into its recovery quarantine"
+            )
+            let journal = try PropertyListDecoder().decode(
+                TestJournal.self,
+                from: Data(contentsOf: receipt.journalURL)
+            )
+            guard let createdDirectory = journal.createdDirectoryIdentities?.first(where: {
+                $0.relativePath == "Library/Created"
+            }) else {
+                throw TestFailure.assertion("interrupted restore retains the created directory identity")
+            }
+            let quarantineName = ".wqpatch-remove-\(createdDirectory.identity.device)-\(createdDirectory.identity.inode)"
+            try check(
+                !FileManager.default.fileExists(
+                    atPath: root.appendingPathComponent("Library/Created").path
+                )
+                    && FileManager.default.fileExists(
+                        atPath: root.appendingPathComponent("Library/\(quarantineName)").path
+                    ),
+                "crash leaves the owned directory at its authenticated quarantine path"
             )
 
             try WQPatchTransaction.restore(

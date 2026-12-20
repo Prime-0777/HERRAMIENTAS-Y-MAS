@@ -4087,7 +4087,7 @@ private enum SecurePatchFileSystem {
                         && quarantineName(for: candidate.identity) == name
                 }) {
                     guard try directoryIdentity(
-                        relativePath: childPath,
+                        relativePath: "\(path)/\(name)",
                         root: root
                     ) == quarantinedChild.identity else {
                         throw WQPatchError.recoveryRequired
