@@ -3,24 +3,58 @@
 #define fsgetpath WQFixtureGetPath
 #import "../WQAccess.m"
 #undef fsgetpath
+#include <errno.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <signal.h>
+#include <string.h>
+#include <sys/types.h>
 SecTaskRef SecTaskCreateFromSelf(CFAllocatorRef allocator) { (void)allocator; return NULL; }
 CFTypeRef SecTaskCopyValueForEntitlement(SecTaskRef task, CFStringRef entitlement, CFErrorRef *error)
 { (void)task; (void)entitlement; (void)error; return NULL; }
 static NSString *mode;
 static _Atomic unsigned long calls;
+static _Atomic BOOL peerCheckpointReached;
+static _Atomic unsigned startChunkMask;
 static dispatch_semaphore_t blockedWorkerGate;
+static dispatch_semaphore_t startChunkGate;
 static dispatch_once_t blockedWorkerGateOnce;
+
+static void prepareWorkerGates(void)
+{
+    dispatch_once(&blockedWorkerGateOnce, ^{
+        blockedWorkerGate = dispatch_semaphore_create(0);
+        startChunkGate = dispatch_semaphore_create(0);
+    });
+}
+
+static void waitForBothChunks(uint64_t inode)
+{
+    if (inode != 1 && inode != 32769) return;
+    prepareWorkerGates();
+    unsigned bit = inode == 1 ? 1u : 2u;
+    unsigned previous = atomic_fetch_or_explicit(&startChunkMask, bit, memory_order_acq_rel);
+    if (previous & bit) return;
+    if ((previous | bit) == 3u) {
+        dispatch_semaphore_signal(startChunkGate);
+        dispatch_semaphore_signal(startChunkGate);
+    }
+    if (dispatch_semaphore_wait(startChunkGate, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)) != 0) {
+        fprintf(stderr, "FAIL: both scan chunks did not start within 30 seconds\n");
+        fflush(stderr);
+        _exit(26);
+    }
+}
 
 static void waitForPeerCheckpoint(void)
 {
-    dispatch_once(&blockedWorkerGateOnce, ^{ blockedWorkerGate = dispatch_semaphore_create(0); });
+    prepareWorkerGates();
     if (dispatch_semaphore_wait(blockedWorkerGate, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)) != 0) {
         fprintf(stderr, "FAIL: peer worker did not commit a checkpoint within 30 seconds\n");
         fflush(stderr);
         _exit(26);
     }
+    if (atomic_load_explicit(&peerCheckpointReached, memory_order_acquire)) _exit(25);
 }
 
 static BOOL waitForChild(NSTask *task, NSString *childMode)
@@ -32,19 +66,36 @@ static BOOL waitForChild(NSTask *task, NSString *childMode)
     fprintf(stderr, "TIMEOUT: child mode=%s exceeded 45 seconds; sending TERM\n", childMode.UTF8String);
     fflush(stderr);
     if (task.isRunning) [task terminate];
-    if (dispatch_semaphore_wait(exited, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) != 0) {
-        pid_t processID = task.processIdentifier;
-        if (task.isRunning && processID > 0) kill(processID, SIGKILL);
-        [task waitUntilExit];
+    if (dispatch_semaphore_wait(exited, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0) {
+        fprintf(stderr, "TIMEOUT: child mode=%s exited after TERM with status=%d\n",
+                childMode.UTF8String, task.terminationStatus);
+        fflush(stderr);
+        return NO;
     }
+
+    pid_t processID = task.processIdentifier;
+    if (task.isRunning && processID > 0 && kill(processID, SIGKILL) != 0 && errno != ESRCH) {
+        fprintf(stderr, "ERROR: could not send SIGKILL to child mode=%s: %s\n",
+                childMode.UTF8String, strerror(errno));
+        fflush(stderr);
+    }
+    if (dispatch_semaphore_wait(exited, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0) {
+        fprintf(stderr, "ERROR: child mode=%s did not report termination after SIGKILL\n", childMode.UTF8String);
+        fflush(stderr);
+        return NO;
+    }
+    fprintf(stderr, "TIMEOUT: child mode=%s exited after SIGKILL with status=%d\n",
+            childMode.UTF8String, task.terminationStatus);
+    fflush(stderr);
     return NO;
 }
 ssize_t WQFixtureGetPath(char *buffer, size_t size, fsid_t *fsid, uint64_t inode)
 {
     (void)fsid;
     atomic_fetch_add(&calls, 1);
+    if ([mode hasSuffix:@"crash"]) waitForBothChunks(inode);
     if (([mode isEqual:@"prefix-crash"] && inode == 32769) || ([mode isEqual:@"gap-crash"] && inode == 1)) {
-        // The parent worker exits after a peer commits the other chunk.
+        // The peer's checkpoint callback releases this worker and exits the process.
         waitForPeerCheckpoint();
     }
     if ([mode isEqual:@"prefix-resume"] && inode > 1 && inode < 32769) {
@@ -82,12 +133,15 @@ int main(int argc, const char *argv[])
             mode = @(argv[1]);
             fprintf(stderr, "PHASE: begin inode scan mode=%s\n", mode.UTF8String);
             fflush(stderr);
+            if ([mode hasSuffix:@"crash"]) prepareWorkerGates();
             fsid_t fsid = {{1, 2}};
             NSArray *found = wq_scan_children(fsid, 1, 65536, @[@"/checkpoint-root"], nil, QOS_CLASS_UTILITY, NO,
                 ^(int64_t __unused done, int64_t __unused total, const NSUInteger *__unused counts) {
                     if ([mode hasSuffix:@"crash"]) {
                         fprintf(stderr, "PHASE: checkpoint progress reached in mode=%s; exiting for crash fixture\n", mode.UTF8String);
                         fflush(stderr);
+                        atomic_store_explicit(&peerCheckpointReached, YES, memory_order_release);
+                        dispatch_semaphore_signal(blockedWorkerGate);
                         _exit(25);
                     }
                 }, nil);
@@ -103,6 +157,18 @@ int main(int argc, const char *argv[])
             run([kind stringByAppendingString:@"-crash"], 25);
             NSDictionary *saved = WQScanJournalLoad(key);
             check([saved[@"next"] longLongValue] == ([kind isEqual:@"prefix"] ? 32769 : 1), @"checkpoint advances only over contiguous completed ranges");
+            if ([kind isEqual:@"gap"]) {
+                BOOL savedLaterRange = NO;
+                for (id range in [saved[@"ranges"] isKindOfClass:NSArray.class] ? saved[@"ranges"] : @[]) {
+                    if (![range isKindOfClass:NSArray.class] || [range count] != 2 ||
+                        ![range[0] isKindOfClass:NSNumber.class] || ![range[1] isKindOfClass:NSNumber.class]) continue;
+                    if ([range[0] longLongValue] == 32769 && [range[1] longLongValue] == 65536) {
+                        savedLaterRange = YES;
+                        break;
+                    }
+                }
+                check(savedLaterRange, @"gap checkpoint preserves the completed second range");
+            }
             run([kind stringByAppendingString:@"-resume"], 0);
         }
         // A corrupt payload must fall back to scanning, never skip a range.
