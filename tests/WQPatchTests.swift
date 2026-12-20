@@ -382,7 +382,7 @@ private enum WQPatchTests {
                 )
                 let packageData = try Data(contentsOf: packageURL)
                 let decoded = try WQPatchCodec.decode(packageData, password: password)
-                try check(decoded.project == project, "metadata-only package preserves all selected bundles")
+                try check(decoded == project, "metadata-only package preserves all selected bundles")
 
                 guard let workspaceURL = try WQPatchWorkspaceStore.workspaceURL(
                     projectID: project.id,
