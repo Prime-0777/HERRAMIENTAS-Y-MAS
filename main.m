@@ -5193,7 +5193,7 @@ static NSString *const kWQSearchSubfoldersPref = @"WQSearchSubfolders";
                 }];
                 [nameAlert addTextFieldWithConfigurationHandler:^(UITextField *field) {
                     field.secureTextEntry = YES;
-                    field.placeholder = WQLocalizedNullable(@"Password");
+                    field.placeholder = WQLocalizedNullable(@"Password (leave blank for public)");
                 }];
                 [nameAlert addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
                 __weak UIAlertController *weakNameAlert = nameAlert;

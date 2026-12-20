@@ -213,6 +213,16 @@ class LocalizationTests(unittest.TestCase):
         for key, value in expected.items():
             self.assertEqual(chinese.get(key), value)
 
+    def test_patch_actions_have_spanish_translations(self):
+        spanish = read_table(ROOT / "es.lproj/Localizable.strings")
+        expected = {
+            "Apply Patch…": "Aplicar parche…",
+            "Restore Patch…": "Restaurar parche…",
+            "Apply": "Aplicar",
+        }
+        for key, value in expected.items():
+            self.assertEqual(spanish.get(key), value)
+
     def test_unused_restore_keys_are_removed(self):
         english = read_table(ROOT / "en.lproj/Localizable.strings")
         chinese = read_table(ROOT / "zh-Hans.lproj/Localizable.strings")

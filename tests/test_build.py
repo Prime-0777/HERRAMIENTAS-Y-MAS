@@ -23,6 +23,13 @@ if [ "$1" = "--sdk" ] && [ "$3" = "--show-sdk-path" ]; then
 fi
 if [ "$1" = "--sdk" ] && [ "$3" = "clang" ]; then
     if [ -n "${FAKE_CLANG_ARGS:-}" ]; then printf '%s\n' "$@" > "$FAKE_CLANG_ARGS"; fi
+    included_header=
+    previous=
+    for argument in "$@"; do
+        if [ "$previous" = "-include" ]; then included_header=$argument; fi
+        previous=$argument
+    done
+    test -n "$included_header" && test -f "$included_header"
     output=
     previous=
     for argument in "$@"; do
@@ -41,15 +48,25 @@ fi
 if [ "$1" = "--sdk" ] && [ "$3" = "swiftc" ]; then
     output=
     constants=
+    module=
+    header=
     previous=
     for argument in "$@"; do
         if [ "$previous" = "-o" ]; then output=$argument; fi
         if [ "$previous" = "-emit-const-values-path" ]; then constants=$argument; fi
+        if [ "$previous" = "-emit-module-path" ]; then module=$argument; fi
+        if [ "$previous" = "-emit-objc-header-path" ]; then header=$argument; fi
         previous=$argument
     done
-    test -n "$output" && test -n "$constants"
+    test -n "$output" && test -n "$constants" && test -n "$module" && test -n "$header"
+    test -f WQShortcuts.swift && test -f WQPatch.swift
+    rm -f -- "$output" "$constants" "$module" "$header"
     printf 'fixture object\n' > "$output"
     printf '[]\n' > "$constants"
+    if [ "${FAKE_NO_SWIFT_MODULE:-0}" != 1 ]; then printf 'fixture module\n' > "$module"; fi
+    if [ "${FAKE_NO_SWIFT_HEADER:-0}" != 1 ]; then
+        printf '#import <Foundation/Foundation.h>\n@interface WQPatchManager : NSObject\n@end\n' > "$header"
+    fi
     exit 0
 fi
 if [ "$1" = "appintentsmetadataprocessor" ]; then
@@ -208,7 +225,7 @@ class StagedBuildTests(unittest.TestCase):
             root = Path(directory)
             project = root / "project"
             project.mkdir()
-            for name in ("build.sh", "Info.plist", "entitlements.plist", "WQShortcuts.swift"):
+            for name in ("build.sh", "Info.plist", "entitlements.plist", "WQShortcuts.swift", "WQPatch.swift"):
                 shutil.copy2(ROOT / name, project / name)
             (project / "icons").mkdir()
             for name in ("AppIcon1024.png", "AppIcon1024-dark.png", "AppIcon1024-tinted.png"):
@@ -216,7 +233,7 @@ class StagedBuildTests(unittest.TestCase):
             environment = self._fake_environment(root)
             environment.pop("WQFILES_FINAL_IPA", None)
             result = subprocess.run(
-                [str(project / "build.sh")], cwd=project, env=environment,
+                ["bash", str(project / "build.sh")], cwd=project, env=environment,
                 text=True, capture_output=True, check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -226,7 +243,7 @@ class StagedBuildTests(unittest.TestCase):
     def _project_copy(self, root: Path, runner: str | None, executable: bool = True) -> Path:
         project = root / "project"
         project.mkdir()
-        for name in ("build.sh", "Info.plist", "entitlements.plist", "WQShortcuts.swift"):
+        for name in ("build.sh", "Info.plist", "entitlements.plist", "WQShortcuts.swift", "WQPatch.swift"):
             shutil.copy2(ROOT / name, project / name)
         (project / "icons").mkdir()
         for name in ("AppIcon1024.png", "AppIcon1024-dark.png", "AppIcon1024-tinted.png"):
@@ -252,7 +269,7 @@ class StagedBuildTests(unittest.TestCase):
             environment.pop("WQ_SKIP_PREFLIGHT", None)
         environment["PREFLIGHT_MARKER"] = str(root / "preflight-ran")
         result = subprocess.run(
-            [str(project / "build.sh")], cwd=project, env=environment,
+            ["bash", str(project / "build.sh")], cwd=project, env=environment,
             text=True, capture_output=True, check=False, timeout=120,
         )
         return result, project, root / "preflight-ran"
@@ -303,7 +320,7 @@ class StagedBuildTests(unittest.TestCase):
             environment["WQFILES_FINAL_IPA"] = str(final)
             environment["FAKE_CLANG_ARGS"] = str(root / "clang-args")
             result = subprocess.run(
-                [str(BUILD)], cwd=ROOT, env=environment,
+                ["bash", str(BUILD)], cwd=ROOT, env=environment,
                 text=True, capture_output=True, check=False, timeout=120,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -313,6 +330,8 @@ class StagedBuildTests(unittest.TestCase):
             self.assertEqual(minimum, "15.0")
             targets = [a for a in arguments if a.startswith("-miphoneos-version-min=")]
             self.assertEqual(targets, ["-miphoneos-version-min=15.0"])
+            include_index = arguments.index("-include")
+            self.assertTrue(arguments[include_index + 1].endswith("/WQFiles-Swift.h"))
 
     def test_success_publishes_only_a_validated_zip(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -323,7 +342,7 @@ class StagedBuildTests(unittest.TestCase):
             environment = self._fake_environment(root)
             environment["WQFILES_FINAL_IPA"] = str(final)
             result = subprocess.run(
-                [str(BUILD)], cwd=ROOT, env=environment,
+                ["bash", str(BUILD)], cwd=ROOT, env=environment,
                 text=True, capture_output=True, check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -353,7 +372,7 @@ class StagedBuildTests(unittest.TestCase):
             environment["WQFILES_FINAL_IPA"] = str(final)
             environment["FAKE_ZIP_FAIL"] = "1"
             result = subprocess.run(
-                [str(BUILD)], cwd=ROOT, env=environment,
+                ["bash", str(BUILD)], cwd=ROOT, env=environment,
                 text=True, capture_output=True, check=False,
             )
             self.assertNotEqual(result.returncode, 0)
@@ -372,7 +391,7 @@ class StagedBuildTests(unittest.TestCase):
             environment["WQFILES_FINAL_IPA"] = str(final)
             environment["FAKE_DROP_GROUP"] = "1"
             result = subprocess.run(
-                [str(BUILD)], cwd=ROOT, env=environment,
+                ["bash", str(BUILD)], cwd=ROOT, env=environment,
                 text=True, capture_output=True, check=False,
             )
             self.assertNotEqual(result.returncode, 0)
@@ -387,7 +406,7 @@ class StagedBuildTests(unittest.TestCase):
             environment["WQFILES_FINAL_IPA"] = str(final)
             environment[variable] = "1"
             result = subprocess.run(
-                [str(BUILD)], cwd=ROOT, env=environment,
+                ["bash", str(BUILD)], cwd=ROOT, env=environment,
                 text=True, capture_output=True, check=False,
             )
             return result, final.exists()
@@ -402,7 +421,7 @@ class StagedBuildTests(unittest.TestCase):
             environment["FAKE_VTOOL_LOG"] = str(root / "vtool.log")
             environment.update(variables)
             result = subprocess.run(
-                [str(BUILD)], cwd=ROOT, env=environment,
+                ["bash", str(BUILD)], cwd=ROOT, env=environment,
                 text=True, capture_output=True, check=False, timeout=120,
             )
             log = root / "vtool.log"
@@ -473,6 +492,18 @@ class StagedBuildTests(unittest.TestCase):
         result, published = self._build_with("FAKE_NO_INTENTS")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Shortcuts metadata", result.stderr + result.stdout)
+        self.assertFalse(published)
+
+    def test_missing_swift_module_fails_the_build(self):
+        result, published = self._build_with("FAKE_NO_SWIFT_MODULE")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("swiftc wrote no WQFiles module", result.stderr + result.stdout)
+        self.assertFalse(published)
+
+    def test_missing_swift_bridge_header_fails_the_build(self):
+        result, published = self._build_with("FAKE_NO_SWIFT_HEADER")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("swiftc wrote no Objective-C bridge header", result.stderr + result.stdout)
         self.assertFalse(published)
 
     def test_shortcuts_metadata_without_the_actions_fails_the_build(self):

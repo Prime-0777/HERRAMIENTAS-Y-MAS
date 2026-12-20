@@ -120,7 +120,7 @@ compile_run WQLaunchServicesTests -DWQ_LS_TESTING WQLaunchServices.m WQLocalizat
 
 printf '\n== WQLocalizationTests (runtime, all languages) ==\n'
 localization_status=0
-run_bounded "$TEST_TIMEOUT" tests/run_localization_tests.sh > "$OUT/localization-runtime.log" 2>&1 || localization_status=$?
+run_bounded "$TEST_TIMEOUT" bash tests/run_localization_tests.sh > "$OUT/localization-runtime.log" 2>&1 || localization_status=$?
 localization_timed_out=$WQ_RUN_TIMED_OUT
 if [[ $localization_status -ne 0 ]]; then
     cat "$OUT/localization-runtime.log" >&2
@@ -164,30 +164,36 @@ if [[ "${WQ_SKIP_IOS_CHECK:-0}" != 1 ]]; then
     printf '\n== Strict iOS arm64 syntax/link checks ==\n'
     IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
     MIN_OS=$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' Info.plist)
+    SWIFT_TARGET="arm64-apple-ios$MIN_OS"
+    SWIFT_OBJECT="$OUT/WQShortcutsIntents.o"
+    SWIFT_HEADER="$OUT/WQFiles-Swift.h"
+    SWIFT_COMPAT_LIBS="$(dirname "$(dirname "$(xcrun --sdk iphoneos --find swiftc)")")/lib/swift/iphoneos"
+    cat > "$OUT/appintents-protocols.json" <<'JSON'
+["AppIntent","EntityQuery","AppEntity","TransientEntity","AppEnum","AppShortcutProviding","AppShortcutsProvider","AnyResolverProviding","AppIntentsPackage","DynamicOptionsProvider","_IntentValueRepresentable","_AssistantIntentsProvider","_GenerativeFunctionExtractable","IntentValueQuery","Resolver"]
+JSON
+    xcrun --sdk iphoneos swiftc -target "$SWIFT_TARGET" -sdk "$IOS_SDK" -module-name WQFiles -parse-as-library -O -whole-module-optimization \
+        -swift-version 5 -warnings-as-errors -module-cache-path "$OUT/modules-swift" -import-objc-header WQShortcuts.h \
+        -emit-module -emit-module-path "$OUT/WQFiles.swiftmodule" \
+        -emit-objc-header-path "$SWIFT_HEADER" \
+        -emit-const-values-path "$OUT/WQShortcutsIntents.swiftconstvalues" \
+        -Xfrontend -const-gather-protocols-file -Xfrontend "$OUT/appintents-protocols.json" \
+        -c WQShortcuts.swift WQPatch.swift -o "$SWIFT_OBJECT" > "$OUT/ios-swift.log" 2>&1 || {
+        cat "$OUT/ios-swift.log" >&2
+        exit 1
+    }
+        [[ -f "$OUT/WQFiles.swiftmodule" ]] || { echo "swiftc wrote no WQFiles module" >&2; exit 1; }
+    [[ -f "$SWIFT_HEADER" ]] || { echo "swiftc wrote no Objective-C bridge header" >&2; exit 1; }
+    [[ -f "$SWIFT_OBJECT" ]] || { echo "swiftc wrote no Swift object" >&2; exit 1; }
     SOURCES=(WQCore.m WQAccess.m WQScanTask.m WQLocalization.m WQLaunchServices.m WQUI.m WQSharing.m WQApps.m WQCache.m WQPlistEditor.m WQHexViewer.m WQSQLiteViewer.m WQSQLiteSave.m WQHealth.m WQTrash.m WQArchive.m WQSyntax.m WQMediaStream.m WQWebServer.m WQTheme.m WQInspector.m WQShortcuts.m WQCrash.m WQHotdog.m main.m)
-    FLAGS=(-fobjc-arc -fmodules "-fmodules-cache-path=$OUT/modules-ios" -arch arm64 "-miphoneos-version-min=$MIN_OS" -isysroot "$IOS_SDK" -Wall -Wextra -Werror -O2)
+    FLAGS=(-fobjc-arc -fmodules "-fmodules-cache-path=$OUT/modules-ios" -arch arm64 "-miphoneos-version-min=$MIN_OS" -isysroot "$IOS_SDK" -Wall -Wextra -Werror -O2 -include "$SWIFT_HEADER")
     xcrun --sdk iphoneos clang -fsyntax-only "${FLAGS[@]}" "${SOURCES[@]}" > "$OUT/ios-syntax.log" 2>&1 || {
         cat "$OUT/ios-syntax.log" >&2
         exit 1
     }
     xcrun --sdk iphoneos clang "${FLAGS[@]}" -framework UIKit -framework Foundation -framework Security -framework UniformTypeIdentifiers -framework JavaScriptCore -lsqlite3 -lz \
-        "${SOURCES[@]}" -o "$OUT/WQFiles-link-check" > "$OUT/ios-link.log" 2>&1 || {
+        -weak_framework AppIntents -L "$IOS_SDK/usr/lib/swift" -L "$SWIFT_COMPAT_LIBS" \
+        "${SOURCES[@]}" "$SWIFT_OBJECT" -o "$OUT/WQFiles-link-check" > "$OUT/ios-link.log" 2>&1 || {
         cat "$OUT/ios-link.log" >&2
-        exit 1
-    }
-    # The Shortcuts actions: the Swift file compiles against the same header
-    # the Objective-C side implements, and links with it.
-    xcrun --sdk iphoneos swiftc -target "arm64-apple-ios$MIN_OS" -sdk "$IOS_SDK" -module-name WQFiles -parse-as-library -O \
-        -swift-version 5 -warnings-as-errors -module-cache-path "$OUT/modules-swift" -import-objc-header WQShortcuts.h \
-        -c WQShortcuts.swift -o "$OUT/WQShortcutsIntents.o" > "$OUT/ios-swift.log" 2>&1 || {
-        cat "$OUT/ios-swift.log" >&2
-        exit 1
-    }
-    xcrun --sdk iphoneos clang "${FLAGS[@]}" -framework UIKit -framework Foundation -framework Security -framework UniformTypeIdentifiers -framework JavaScriptCore -lsqlite3 -lz \
-        -weak_framework AppIntents -L "$IOS_SDK/usr/lib/swift" \
-        -L "$(dirname "$(dirname "$(xcrun --sdk iphoneos --find swiftc)")")/lib/swift/iphoneos" \
-        "${SOURCES[@]}" "$OUT/WQShortcutsIntents.o" -o "$OUT/WQFiles-link-check-swift" > "$OUT/ios-link-swift.log" 2>&1 || {
-        cat "$OUT/ios-link-swift.log" >&2
         exit 1
     }
     printf 'iOS syntax and link checks: PASS\n'

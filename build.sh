@@ -119,8 +119,9 @@ APP="$OUT/Payload/WQFiles.app"
 mkdir -p "$APP"
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 # Shortcuts actions: App Intents exist in Swift only (and only from iOS 16: on
-# iOS 15 the framework is missing, so it is weak-linked below), so the one Swift file is
-# compiled here and linked with the Objective-C sources. The compiler also
+# Shortcuts actions use App Intents, and patch packages expose an Objective-C
+# bridge. iOS 15 lacks App Intents, so it is weak-linked below. Compile both
+# Swift sources as one module. The compiler also
 # writes what the actions declare (titles, parameters) for the metadata step
 # further down.
 SWIFT_TARGET="arm64-apple-ios$MINIMUM_IOS_VERSION"
@@ -131,13 +132,15 @@ SWIFT_COMPAT_LIBS="$(dirname "$(dirname "$(xcrun --sdk iphoneos --find swiftc)")
 cat > "$OUT/appintents-protocols.json" <<'JSON'
 ["AppIntent","EntityQuery","AppEntity","TransientEntity","AppEnum","AppShortcutProviding","AppShortcutsProvider","AnyResolverProviding","AppIntentsPackage","DynamicOptionsProvider","_IntentValueRepresentable","_AssistantIntentsProvider","_GenerativeFunctionExtractable","IntentValueQuery","Resolver"]
 JSON
-xcrun --sdk iphoneos swiftc -target "$SWIFT_TARGET" -sdk "$SDK" -module-name WQFiles -parse-as-library -O \
+xcrun --sdk iphoneos swiftc -target "$SWIFT_TARGET" -sdk "$SDK" -module-name WQFiles -parse-as-library -O -whole-module-optimization \
     -swift-version 5 -warnings-as-errors -module-cache-path "$OUT/ModuleCache" -import-objc-header WQShortcuts.h \
+    -emit-module -emit-module-path "$OUT/WQFiles.swiftmodule" \
     -emit-objc-header-path "$OUT/WQFiles-Swift.h" \
     -emit-const-values-path "$OUT/WQShortcutsIntents.swiftconstvalues" \
     -Xfrontend -const-gather-protocols-file -Xfrontend "$OUT/appintents-protocols.json" \
     -c WQShortcuts.swift WQPatch.swift -o "$SWIFT_OBJECT"
 [[ -f "$SWIFT_OBJECT" && -f "$OUT/WQShortcutsIntents.swiftconstvalues" ]] || fail "swiftc wrote no Shortcuts object or constant values"
+[[ -f "$OUT/WQFiles.swiftmodule" ]] || fail "swiftc wrote no WQFiles module"
 [[ -f "$OUT/WQFiles-Swift.h" ]] || fail "swiftc wrote no Objective-C bridge header"
 xcrun --sdk iphoneos clang -fobjc-arc -fmodules -fmodules-cache-path="$OUT/ModuleCache" -arch arm64 \
     -include "$OUT/WQFiles-Swift.h" \

@@ -266,14 +266,14 @@ private enum WQPatchCodec {
 
 @objc(WQPatchManager)
 public final class WQPatchManager: NSObject {
-    @objc public static func createPatch(container: String,
+    @objc(createPatchWithContainer:bundleID:selectedPaths:name:password:error:)
+    public static func createPatch(container: String,
                                          bundleID: String,
                                          selectedPaths: [String],
                                          name: String,
                                          password: String,
                                          error: NSErrorPointer) -> String? {
         do {
-            guard !password.isEmpty else { throw WQPatchError.invalidPassword }
             let bundle = try WQPatchCodec.canonicalBundle(bundleID)
             let containerURL = URL(fileURLWithPath: container, isDirectory: true).standardizedFileURL
             var rules: [WQPatchRule] = []
@@ -340,7 +340,7 @@ public final class WQPatchManager: NSObject {
                 id: UUID(),
                 name: name.trimmingCharacters(in: .whitespacesAndNewlines),
                 author: "",
-                isPrivate: true,
+                isPrivate: !password.isEmpty,
                 createdAt: now,
                 updatedAt: now,
                 bundleIdentifiers: [bundle],
@@ -387,7 +387,8 @@ public final class WQPatchManager: NSObject {
         }
     }
 
-    @objc public static func applyPatch(path: String, container: String, bundleID: String,
+    @objc(applyPatchWithPath:container:bundleID:password:error:)
+    public static func applyPatch(path: String, container: String, bundleID: String,
                                         password: String,
                                         error: NSErrorPointer) -> Bool {
         do {
@@ -433,7 +434,8 @@ public final class WQPatchManager: NSObject {
         }
     }
 
-    @objc public static func restorePatch(path: String, container: String,
+    @objc(restorePatchWithPath:container:password:error:)
+    public static func restorePatch(path: String, container: String,
                                           password: String,
                                           error: NSErrorPointer) -> Bool {
         do {
