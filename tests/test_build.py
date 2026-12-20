@@ -6,6 +6,7 @@ import plistlib
 import stat
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -60,6 +61,9 @@ if [ "$1" = "--sdk" ] && [ "$3" = "swiftc" ]; then
     done
     test -n "$output" && test -n "$constants" && test -n "$module" && test -n "$header"
     test -f WQShortcuts.swift && test -f WQPatch.swift
+    test -f WallpaperLabModels.swift && test -f SecureZIPArchive.swift
+    test -f WallpaperLabService.swift && test -f WallpaperInstaller.swift
+    test -f WQWallpaperLabManager.swift
     rm -f -- "$output" "$constants" "$module" "$header"
     printf 'fixture object\n' > "$output"
     printf '[]\n' > "$constants"
@@ -189,6 +193,180 @@ exec /usr/bin/unzip "$@"
 
 
 class DeclaredTypeTests(unittest.TestCase):
+    def test_patch_package_types_are_declared(self):
+        with (ROOT / "Info.plist").open("rb") as plist_file:
+            info = plistlib.load(plist_file)
+        declarations = info.get("UTImportedTypeDeclarations", [])
+        extensions = {
+            extension
+            for declaration in declarations
+            for extension in declaration.get("UTTypeTagSpecification", {}).get("public.filename-extension", [])
+        }
+        self.assertTrue({"3105", "3105pass", "tendies"} <= extensions)
+
+    def test_installed_tab_and_patch_runtime_suite_are_wired(self):
+        main = (ROOT / "main.m").read_text(encoding="utf-8")
+        runner = (ROOT / "tests" / "run_all_tests.sh").read_text(encoding="utf-8")
+        self.assertIn("WQInstalledViewController", main)
+        self.assertIn("WQNavigationController *installedNav", main)
+        self.assertIn("validatePatchWithPath", main)
+        self.assertIn("importPatchWithSourcePath", main)
+        self.assertIn("restorePatchWithPath", main)
+        self.assertIn("createPatchWithContainer", main)
+        self.assertIn("WQPatchCreateViewController", main)
+        self.assertIn("createPatchWithBundleIDs", main)
+        self.assertIn("wq_patch_application_bundle_identifiers", main)
+        self.assertIn("tableView.allowsMultipleSelection = YES", main)
+        self.assertIn('@"Project name"', main)
+        self.assertIn('@"Author (optional)"', main)
+        self.assertIn('@"Password (leave blank for public)"', main)
+        self.assertIn('@"Private Patch"', main)
+        self.assertIn("wq_patch_application_containers(bundleIDs", main)
+        self.assertIn("wq_grant(container)", main)
+        self.assertIn('@"Edit Workspace"', main)
+        patch_tests = (ROOT / "tests" / "WQPatchTests.swift").read_text(encoding="utf-8")
+        self.assertIn("testWorkspaceSeededPatchCreation", patch_tests)
+        self.assertIn("if (![ext isEqualToString:@\"tendies\"] && !info)", main)
+        self.assertIn('WQLocalizedNullable(@"Invalid or unsupported patch package.")', main)
+        self.assertIn("tests/WQPatchTests.swift", runner)
+        self.assertIn("WQPatchTests (runtime filesystem and package tests)", runner)
+        self.assertIn("wq_patch_hides_package_metadata", main)
+        self.assertIn('@"Protected 3105 patch"', main)
+        self.assertIn("if (!hidesMetadata)", main)
+        self.assertIn("wq_write_from_file_if_unchanged(dest, source, confirmed, error)", main)
+        self.assertIn('@"Restore to Original Location"', main)
+        self.assertIn("wq_backup_original_path(current.path)", main)
+        self.assertIn("wq_write_from_file_with_backup(original, backup, &unit, error)", main)
+        self.assertNotIn(
+            '[NSString stringWithFormat:@"%@\\n%@", path.lastPathComponent, targets]',
+            main,
+        )
+
+    def test_patch_rule_replacement_uses_rule_bound_transactions(self):
+        main = (ROOT / "main.m").read_text(encoding="utf-8")
+        patch = (ROOT / "WQPatch.swift").read_text(encoding="utf-8")
+        runtime_tests = (ROOT / "tests" / "WQPatchTests.swift").read_text(encoding="utf-8")
+        self.assertIn('@"Patch Files"', main)
+        self.assertIn("WQPatchRulesViewController", main)
+        self.assertIn("applyPatchRuleWithPath", main)
+        self.assertIn("restorePatchRuleWithPath", main)
+        self.assertIn("wq_patch_application_containers(@[bundleID]", main)
+        self.assertIn("sourceRuleID: sourceRuleID", patch)
+        self.assertIn("static func applyRule(", patch)
+        self.assertIn("static func restoreRule(", patch)
+        self.assertIn("static func inspectRuleOperation(", patch)
+        self.assertIn("sourceRuleID", patch)
+        self.assertIn("privateWorkspaceUnavailable", patch)
+        self.assertIn("testIndividualRuleTransactions", runtime_tests)
+        self.assertIn("testIndividualRuleFailuresAndRecovery", runtime_tests)
+        self.assertIn("testConcurrentRuleApply", runtime_tests)
+        self.assertIn("testRuleInspectionPrivacyBoundary", runtime_tests)
+
+    def test_wallpaperlab_ui_calls_real_services_with_exclusion(self):
+        main = (ROOT / "main.m").read_text(encoding="utf-8")
+        for call in (
+            "WQWallpaperLabManager importPackageAtPath",
+            "WQWallpaperLabManager installPackageAtPath",
+            "WQWallpaperLabManager deletePackageAtPath",
+            "WQWallpaperLabManager restoreReceiptWithID",
+            "WQWallpaperLabManager resetCustomDescriptorsWithError",
+        ):
+            self.assertIn(call, main)
+        self.assertIn("BOOL _operationInProgress", main)
+        self.assertIn("if (_operationInProgress) return;", main)
+        self.assertIn("setBusy:YES message:", main)
+        self.assertIn("setBusy:NO message:nil", main)
+
+        service = (ROOT / "WallpaperLabService.swift").read_text(encoding="utf-8")
+        installer = (ROOT / "WallpaperInstaller.swift").read_text(encoding="utf-8")
+        self.assertIn("flock(fileDescriptor, LOCK_EX)", service)
+        self.assertIn("errno == EINTR", service)
+        self.assertIn("try reportUnlocked(", service)
+        self.assertIn("O_NOFOLLOW", service)
+        self.assertIn("savedReceipt == receipt", installer)
+        self.assertIn("installedDescriptor", installer)
+
+    def test_apple_workflow_tests_before_build_and_only_uploads_configured_ipa(self):
+        workflow = (ROOT / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
+        self.assertIn("runs-on: macos-15", workflow)
+        self.assertIn('DEVELOPER_DIR="$(xcode-select -p)"', workflow)
+        self.assertIn("not a full Xcode installation", workflow)
+        self.assertNotIn("/Applications/Xcode.app", workflow)
+        self.assertEqual(workflow.count("bash tests/run_all_tests.sh 2>&1"), 1)
+        self.assertLess(
+            workflow.index("Run Apple and portable regression suites"),
+            workflow.index("Compile and validate without an IPA"),
+        )
+        self.assertLess(
+            workflow.index("Run Apple and portable regression suites"),
+            workflow.index("Build and package signed IPA"),
+        )
+        self.assertIn('WQ_VALIDATE_ONLY: "1"', workflow)
+        self.assertIn("IOS_CERTIFICATE_P12_BASE64", workflow)
+        self.assertIn("IOS_CERTIFICATE_PASSWORD", workflow)
+        self.assertIn("IOS_PROVISIONING_PROFILE_BASE64", workflow)
+        self.assertIn("WQ_CODESIGN_IDENTITY", workflow)
+        self.assertIn("WQ_PROVISIONING_PROFILE_PATH", workflow)
+        self.assertIn("WQ_SIGNING_CERTIFICATE_PATH", workflow)
+        self.assertIn("if: success() && steps.signing.outputs.enabled == 'true'", workflow)
+        self.assertIn("include-hidden-files: true", workflow)
+        self.assertIn(".work/tests/**", workflow)
+        self.assertIn(".work/build/**", workflow)
+        self.assertIn("!.work/build/WQFiles.ipa", workflow)
+        self.assertIn("name: WQ-Files-3105-IPA", workflow)
+        build = (ROOT / "build.sh").read_text(encoding="utf-8")
+        self.assertIn("scripts/prepare_signing_entitlements.py", build)
+        self.assertIn("WQ_SIGNING_CERTIFICATE_PATH", build)
+
+    def test_application_build_includes_integrated_swift_and_c_sources(self):
+        build = (ROOT / "build.sh").read_text(encoding="utf-8")
+        tests = (ROOT / "tests" / "run_all_tests.sh").read_text(encoding="utf-8")
+        for source in (
+            "WQPatch.swift",
+            "WallpaperLabModels.swift",
+            "SecureZIPArchive.swift",
+            "WallpaperLabService.swift",
+            "WallpaperInstaller.swift",
+            "WQWallpaperLabManager.swift",
+            "exploit/wallpaper_zip.c",
+        ):
+            with self.subTest(source=source):
+                self.assertIn(source, build)
+                self.assertIn(source, tests)
+        self.assertIn("WQShortcuts.h", build)
+        self.assertIn("-include \"$OUT/WQFiles-Swift.h\"", build)
+
+    def test_3105pass_requires_the_real_protected_3105_codec(self):
+        patch = (ROOT / "WQPatch.swift").read_text(encoding="utf-8")
+        self.assertIn("validateImportExtension", patch)
+        self.assertIn("extension == \"3105pass\"", patch)
+        self.assertIn("!summary.isPasswordProtected", patch)
+        self.assertIn("destinationExtension = summary.isPasswordProtected ? \"3105pass\" : \"3105\"", patch)
+        self.assertIn('["3105", "3105pass"].contains(file.pathExtension.lowercased())', patch)
+
+    def test_workspace_snapshot_updates_file_digests(self):
+        patch = (ROOT / "WQPatch.swift").read_text(encoding="utf-8")
+        runtime_tests = (ROOT / "tests" / "WQPatchTests.swift").read_text(encoding="utf-8")
+        self.assertIn("var fileDigests: [String: Data]?", patch)
+        self.assertIn("synchronizedManifest.fileDigests", patch)
+        self.assertIn("workspace synchronization persists digests", runtime_tests)
+
+    def test_patch_restore_rejects_incomplete_or_corrupt_journals(self):
+        patch = (ROOT / "WQPatch.swift").read_text(encoding="utf-8")
+        runtime_tests = (ROOT / "tests" / "WQPatchTests.swift").read_text(encoding="utf-8")
+        self.assertIn("static func validatedActiveReceipt(", patch)
+        self.assertIn("try validatedActiveReceiptLocked(", patch)
+        self.assertIn("private static func activeJournal(", patch)
+        self.assertIn("try validatedActiveReceiptLocked(", patch)
+        self.assertIn("testValidatedJournalInspection()", runtime_tests)
+        self.assertIn("corrupt journal is not treated as an absent patch", runtime_tests)
+        self.assertIn("missing journal in a transaction directory requires recovery", runtime_tests)
+        self.assertIn("case multipleBundlesUnsupported", patch)
+        self.assertIn("testMultiBundleApplyAndRestore()", runtime_tests)
+        self.assertIn("testMultiBundleRollbackAndFingerprintValidation()", runtime_tests)
+        self.assertIn("testMultiBundleInterruptedApplyRecovery()", runtime_tests)
+        self.assertIn("containerFingerprints: [String: Data]?", patch)
+
     def test_apps_manager_backups_are_imported_as_zip(self):
         # Import as Backup's picker offers ZIPs; an .adbk is one (issue #19).
         with (ROOT / "Info.plist").open("rb") as plist_file:
@@ -199,7 +377,17 @@ class DeclaredTypeTests(unittest.TestCase):
         self.assertIn("public.zip-archive", adbk[0]["UTTypeConformsTo"])
 
 
+@unittest.skipUnless(sys.platform == "darwin", "Apple build-tool fixtures require macOS")
 class StagedBuildTests(unittest.TestCase):
+    BUILD_SOURCES = (
+        "build.sh", "Info.plist", "entitlements.plist", "WQShortcuts.swift",
+        "scripts/prepare_signing_entitlements.py",
+        "WQPatch.swift", "WallpaperLabModels.swift", "SecureZIPArchive.swift",
+        "WallpaperLabService.swift", "WallpaperInstaller.swift",
+        "WQWallpaperLabManager.swift", "WQShortcuts.h", "WQAccess.h",
+        "WQLaunchServices.h",
+    )
+
     def _fake_environment(self, directory: Path):
         fake_bin = directory / "bin"
         fake_bin.mkdir()
@@ -225,8 +413,11 @@ class StagedBuildTests(unittest.TestCase):
             root = Path(directory)
             project = root / "project"
             project.mkdir()
-            for name in ("build.sh", "Info.plist", "entitlements.plist", "WQShortcuts.swift", "WQPatch.swift"):
-                shutil.copy2(ROOT / name, project / name)
+            for name in self.BUILD_SOURCES:
+                target = project / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / name, target)
+            shutil.copytree(ROOT / "exploit", project / "exploit")
             (project / "icons").mkdir()
             for name in ("AppIcon1024.png", "AppIcon1024-dark.png", "AppIcon1024-tinted.png"):
                 (project / "icons" / name).write_bytes(b"fixture icon")
@@ -237,14 +428,54 @@ class StagedBuildTests(unittest.TestCase):
                 text=True, capture_output=True, check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertTrue((project / "WQFiles.ipa").is_file())
-            self.assertFalse((root / "WQFiles.ipa").exists())
+            self.assertTrue((project / "WQ Files 3105.ipa").is_file())
+            self.assertFalse((root / "WQ Files 3105.ipa").exists())
+
+    def test_validation_only_retains_validated_app_without_creating_ipa(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = self._project_copy(root, self.MARKER_RUNNER)
+            app_path = root / "validation" / "WQFiles.app"
+            environment = self._fake_environment(root)
+            environment["WQ_VALIDATE_ONLY"] = "1"
+            environment["WQ_VALIDATION_APP_PATH"] = str(app_path)
+            result = subprocess.run(
+                ["bash", str(project / "build.sh")], cwd=project, env=environment,
+                text=True, capture_output=True, check=False, timeout=120,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((app_path / "WQFiles").is_file())
+            self.assertTrue((app_path / "Info.plist").is_file())
+            self.assertIn("IPA packaging skipped", result.stdout)
+            self.assertFalse(list(project.glob("*.ipa")))
+            self.assertFalse(list(project.glob(".WQFiles.ipa.*")))
+
+    def test_partial_signing_configuration_fails_without_creating_ipa(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = self._project_copy(root, self.MARKER_RUNNER)
+            (root / "output").mkdir()
+            ipa_path = root / "output" / "WQFiles.ipa"
+            environment = self._fake_environment(root)
+            environment["WQ_CODESIGN_IDENTITY"] = "fixture-identity"
+            environment["WQFILES_FINAL_IPA"] = str(ipa_path)
+            result = subprocess.run(
+                ["bash", str(project / "build.sh")], cwd=project, env=environment,
+                text=True, capture_output=True, check=False, timeout=120,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("certificate signing requires", result.stderr)
+            self.assertFalse(ipa_path.exists())
+            self.assertFalse(list((root / "output").glob(".WQFiles.ipa.*")))
 
     def _project_copy(self, root: Path, runner: str | None, executable: bool = True) -> Path:
         project = root / "project"
         project.mkdir()
-        for name in ("build.sh", "Info.plist", "entitlements.plist", "WQShortcuts.swift", "WQPatch.swift"):
-            shutil.copy2(ROOT / name, project / name)
+        for name in self.BUILD_SOURCES:
+            target = project / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / name, target)
+        shutil.copytree(ROOT / "exploit", project / "exploit")
         (project / "icons").mkdir()
         for name in ("AppIcon1024.png", "AppIcon1024-dark.png", "AppIcon1024-tinted.png"):
             (project / "icons" / name).write_bytes(b"fixture icon")

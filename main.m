@@ -4012,7 +4012,7 @@ static NSString *const kWQSearchSubfoldersPref = @"WQSearchSubfolders";
         _allItem.accessibilityLabel = WQLocalizedNullable(@"Select All");
     }
     self.refreshControl.enabled = NO;
-    self.tableView.allowsMultipleSelection = YES;
+    self.tableView.allowsMultipleSelection = NO;
     self.title = WQLocalizedNullable(@"Select Backups");
     self.navigationItem.rightBarButtonItems = @[_allItem, _deleteItem, _doneItem];
     [self updateBackupSelectionBar];
@@ -4170,7 +4170,7 @@ static NSString *const kWQSearchSubfoldersPref = @"WQSearchSubfolders";
     [_selectedFiles removeAllObjects];
     if (!_fileDoneItem) {
         _fileDoneItem = [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(@"Done") style:wq_primary_button_style()
-                                                        target:self action:@selector(exitFileSelection)];
+                                                        target:self action:@selector(finishFileSelection)];
         _fileAllItem = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"checkmark.circle"]
                                                          style:UIBarButtonItemStylePlain
                                                         target:self action:@selector(selectAllFiles)];
@@ -4194,6 +4194,21 @@ static NSString *const kWQSearchSubfoldersPref = @"WQSearchSubfolders";
     [self updateToolbar];
     [self.tableView reloadData];
     [self.tableView reloadSectionIndexTitles];
+}
+
+- (void)beginFileSelectionWithCompletion:(void (^)(NSArray<NSString *> *))completion
+{
+    self.fileSelectionCompletion = completion;
+    [self enterFileSelection];
+}
+
+- (void)finishFileSelection
+{
+    NSArray<NSString *> *paths = [self selectedFilePaths];
+    void (^completion)(NSArray<NSString *> *) = self.fileSelectionCompletion;
+    self.fileSelectionCompletion = nil;
+    [self exitFileSelection];
+    if (completion) completion(paths);
 }
 
 - (void)selectAllFiles
@@ -5206,6 +5221,8 @@ static NSString *const kWQSearchSubfoldersPref = @"WQSearchSubfolders";
                                                                              bundleID:bundleID
                                                                         selectedPaths:@[itemPath]
                                                                                name:patchName
+                                                                             author:@""
+                                                                           isPrivate:NO
                                                                             password:patchPassword
                                                                               error:&error];
                     if (packagePath.length) {
@@ -10218,6 +10235,1642 @@ static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void
 
 @end
 
+@interface WQWallpaperLabViewController : UITableViewController <UIDocumentPickerDelegate>
+@end
+
+@interface WQInstalledViewController : UITableViewController <UIDocumentPickerDelegate, UISearchResultsUpdating>
+@end
+
+static NSString *wq_installed_application_container_for_identifier(NSString *bundleID)
+{
+    if (!bundleID.length || [bundleID hasPrefix:@"group."] || [bundleID hasPrefix:@"systemgroup."]) {
+        return nil;
+    }
+    for (NSString *path in wq_ls_container_paths(nil) ?: @[]) {
+        if ([wq_bundle_id_for_container(path) isEqualToString:bundleID]) return path;
+    }
+    return nil;
+}
+
+static NSDictionary<NSString *, NSString *> *wq_patch_application_containers(
+    NSArray<NSString *> *bundleIDs,
+    NSString **failure
+)
+{
+    if (bundleIDs.count == 0) {
+        if (failure) *failure = @"The patch has no application bundle targets.";
+        return nil;
+    }
+    NSMutableDictionary<NSString *, NSString *> *containers = [NSMutableDictionary new];
+    for (NSString *bundleID in bundleIDs) {
+        if (![bundleID isKindOfClass:NSString.class] ||
+            [bundleID hasPrefix:@"group."] ||
+            [bundleID hasPrefix:@"systemgroup."]) {
+            if (failure) *failure = @"App Groups are not supported as patch targets in this build.";
+            return nil;
+        }
+        NSString *container = wq_installed_application_container_for_identifier(bundleID);
+        if (!container.length) {
+            if (failure) *failure = @"An application container required by this patch is unavailable.";
+            return nil;
+        }
+        containers[bundleID] = container;
+    }
+    return [containers copy];
+}
+
+static BOOL wq_patch_hides_package_metadata(NSString *path, NSDictionary *info)
+{
+    return [info[@"isPasswordProtected"] boolValue]
+        && ![WQPatchManager workspacePathForPatchPath:path].length;
+}
+
+static NSString *wq_patch_display_name(NSString *path, NSDictionary *info)
+{
+    return wq_patch_hides_package_metadata(path, info)
+        ? WQLocalized(@"Protected 3105 patch")
+        : path.lastPathComponent.stringByDeletingPathExtension;
+}
+
+static NSArray<NSString *> *wq_patch_application_bundle_identifiers(void)
+{
+    NSMutableSet<NSString *> *bundleIDs = [NSMutableSet new];
+    for (NSString *path in wq_ls_container_paths(nil) ?: @[]) {
+        NSString *bundleID = wq_bundle_id_for_container(path);
+        if (!bundleID.length || [bundleID hasPrefix:@"group."] || [bundleID hasPrefix:@"systemgroup."]) {
+            continue;
+        }
+        if (wq_installed_application_container_for_identifier(bundleID).length) {
+            [bundleIDs addObject:bundleID];
+        }
+    }
+    return [[bundleIDs allObjects] sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+}
+
+@interface WQPatchBundlePickerController : UITableViewController
+- (instancetype)initWithBundleIDs:(NSArray<NSString *> *)bundleIDs
+                   selectedBundleIDs:(NSArray<NSString *> *)selectedBundleIDs
+                          completion:(void (^)(NSArray<NSString *> *))completion;
+@end
+
+@implementation WQPatchBundlePickerController {
+    NSArray<NSString *> *_bundleIDs;
+    NSMutableOrderedSet<NSString *> *_selectedBundleIDs;
+    void (^_completion)(NSArray<NSString *> *);
+}
+
+- (instancetype)initWithBundleIDs:(NSArray<NSString *> *)bundleIDs
+                   selectedBundleIDs:(NSArray<NSString *> *)selectedBundleIDs
+                          completion:(void (^)(NSArray<NSString *> *))completion
+{
+    if ((self = [super initWithStyle:UITableViewStyleInsetGrouped])) {
+        _bundleIDs = [bundleIDs copy];
+        _selectedBundleIDs = [NSMutableOrderedSet orderedSetWithArray:selectedBundleIDs ?: @[]];
+        _completion = [completion copy];
+    }
+    return self;
+}
+
+- (void)viewDidLoad
+{
+    [super viewDidLoad];
+    self.title = WQLocalizedNullable(@"Application bundle ID");
+    self.tableView.allowsMultipleSelection = YES;
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:WQLocalizedNullable(@"Done")
+        style:wq_primary_button_style()
+        target:self
+        action:@selector(finishSelection)];
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
+{
+    return (NSInteger)_bundleIDs.count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    static NSString *const identifier = @"WQPatchBundlePickerCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:identifier];
+    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:identifier];
+    NSString *bundleID = _bundleIDs[(NSUInteger)indexPath.row];
+    cell.textLabel.text = wq_display_name(bundleID) ?: bundleID;
+    cell.detailTextLabel.text = bundleID;
+    cell.detailTextLabel.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
+    cell.imageView.image = [UIImage systemImageNamed:@"app.fill"];
+    cell.imageView.tintColor = UIColor.systemPinkColor;
+    cell.accessoryType = [_selectedBundleIDs containsObject:bundleID]
+        ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    NSString *bundleID = _bundleIDs[(NSUInteger)indexPath.row];
+    if ([_selectedBundleIDs containsObject:bundleID]) [_selectedBundleIDs removeObject:bundleID];
+    else [_selectedBundleIDs addObject:bundleID];
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
+}
+
+- (void)finishSelection
+{
+    if (_completion) _completion(_selectedBundleIDs.array);
+    [self.navigationController popViewControllerAnimated:YES];
+}
+
+@end
+
+@interface WQPatchCreateViewController : UITableViewController <UITextFieldDelegate>
+- (instancetype)initWithBundleIDs:(NSArray<NSString *> *)bundleIDs
+                     isPrivate:(BOOL)isPrivate
+                     completion:(void (^)(NSString *, NSString *, NSArray<NSString *> *, BOOL, NSString *))completion;
+@end
+
+@implementation WQPatchCreateViewController {
+    NSArray<NSString *> *_availableBundleIDs;
+    NSMutableOrderedSet<NSString *> *_selectedBundleIDs;
+    NSString *_projectName;
+    NSString *_author;
+    NSString *_password;
+    BOOL _isPrivate;
+    void (^_completion)(NSString *, NSString *, NSArray<NSString *> *, BOOL, NSString *);
+}
+
+- (instancetype)initWithBundleIDs:(NSArray<NSString *> *)bundleIDs
+                         isPrivate:(BOOL)isPrivate
+                        completion:(void (^)(NSString *, NSString *, NSArray<NSString *> *, BOOL, NSString *))completion
+{
+    if ((self = [super initWithStyle:UITableViewStyleInsetGrouped])) {
+        _availableBundleIDs = [bundleIDs copy];
+        _selectedBundleIDs = [NSMutableOrderedSet new];
+        _projectName = @"";
+        _author = @"";
+        _password = @"";
+        _isPrivate = isPrivate;
+        _completion = [completion copy];
+    }
+    return self;
+}
+
+- (void)viewDidLoad
+{
+    [super viewDidLoad];
+    self.title = WQLocalizedNullable(@"New Patch");
+    self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:WQLocalizedNullable(@"Cancel")
+        style:UIBarButtonItemStylePlain
+        target:self
+        action:@selector(cancel)];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:WQLocalizedNullable(@"Done")
+        style:wq_primary_button_style()
+        target:self
+        action:@selector(createPatch)];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView
+{
+    return 4;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
+{
+    switch (section) {
+        case 0: return 2;
+        case 1: return (NSInteger)_selectedBundleIDs.count + 1;
+        case 2:
+        case 3: return 1;
+        default: return 0;
+    }
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section
+{
+    switch (section) {
+        case 0: return WQLocalizedNullable(@"Project name");
+        case 1: return WQLocalizedNullable(@"Application bundle ID");
+        case 2: return WQLocalizedNullable(@"Password");
+        case 3: return WQLocalizedNullable(@"Private Patch");
+        default: return nil;
+    }
+}
+
+- (UITableViewCell *)textFieldCellForTableView:(UITableView *)tableView
+                                    identifier:(NSString *)identifier
+                                   placeholder:(NSString *)placeholder
+                                          text:(NSString *)text
+                                      fieldTag:(NSInteger)fieldTag
+                                        secure:(BOOL)secure
+{
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:identifier];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:identifier];
+        UITextField *field = [UITextField new];
+        field.translatesAutoresizingMaskIntoConstraints = NO;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+        [cell.contentView addSubview:field];
+        [NSLayoutConstraint activateConstraints:@[
+            [field.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:20],
+            [field.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-20],
+            [field.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:12],
+            [field.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-12],
+            [field.heightAnchor constraintGreaterThanOrEqualToConstant:28]
+        ]];
+    }
+    UITextField *field = cell.contentView.subviews.firstObject;
+    if (![field isKindOfClass:UITextField.class]) return cell;
+    [field removeTarget:self action:@selector(updateTextField:) forControlEvents:UIControlEventEditingChanged];
+    field.placeholder = placeholder;
+    field.text = text;
+    field.tag = fieldTag;
+    field.secureTextEntry = secure;
+    field.delegate = self;
+    field.autocapitalizationType = fieldTag == 1 ? UITextAutocapitalizationTypeWords : UITextAutocapitalizationTypeNone;
+    field.textContentType = secure ? UITextContentTypeNewPassword : UITextContentTypeNone;
+    [field addTarget:self action:@selector(updateTextField:) forControlEvents:UIControlEventEditingChanged];
+    return cell;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    if (indexPath.section == 0) {
+        BOOL author = indexPath.row == 1;
+        return [self textFieldCellForTableView:tableView
+                                    identifier:author ? @"WQPatchAuthorCell" : @"WQPatchNameCell"
+                                   placeholder:WQLocalizedNullable(author ? @"Author (optional)" : @"Project name")
+                                          text:author ? _author : _projectName
+                                      fieldTag:author ? 1 : 0
+                                        secure:NO];
+    }
+    if (indexPath.section == 1) {
+        if ((NSUInteger)indexPath.row < _selectedBundleIDs.count) {
+            static NSString *const identifier = @"WQPatchSelectedBundleCell";
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:identifier];
+            if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:identifier];
+            NSString *bundleID = _selectedBundleIDs[(NSUInteger)indexPath.row];
+            cell.textLabel.text = wq_display_name(bundleID) ?: bundleID;
+            cell.detailTextLabel.text = bundleID;
+            cell.detailTextLabel.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
+            cell.imageView.image = [UIImage systemImageNamed:@"app.fill"];
+            cell.imageView.tintColor = UIColor.systemPinkColor;
+            return cell;
+        }
+        static NSString *const addIdentifier = @"WQPatchAddBundleCell";
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:addIdentifier];
+        if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:addIdentifier];
+        cell.textLabel.text = WQLocalizedNullable(@"Add");
+        cell.textLabel.textColor = UIColor.systemPinkColor;
+        cell.imageView.image = [UIImage systemImageNamed:@"plus.circle.fill"];
+        cell.imageView.tintColor = UIColor.systemPinkColor;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return cell;
+    }
+    if (indexPath.section == 2) {
+        return [self textFieldCellForTableView:tableView
+                                    identifier:@"WQPatchPasswordCell"
+                                   placeholder:WQLocalizedNullable(@"Password (leave blank for public)")
+                                          text:_password
+                                      fieldTag:2
+                                        secure:YES];
+    }
+    static NSString *const privateIdentifier = @"WQPatchPrivateCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:privateIdentifier];
+    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:privateIdentifier];
+    cell.textLabel.text = WQLocalizedNullable(@"Private Patch");
+    cell.imageView.image = [UIImage systemImageNamed:@"eye.slash.fill"];
+    cell.imageView.tintColor = UIColor.systemPinkColor;
+    UISwitch *privacySwitch = [UISwitch new];
+    privacySwitch.on = _isPrivate;
+    [privacySwitch addTarget:self action:@selector(privatePatchChanged:) forControlEvents:UIControlEventValueChanged];
+    cell.accessoryView = privacySwitch;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section != 1 || (NSUInteger)indexPath.row != _selectedBundleIDs.count) return;
+    if (_availableBundleIDs.count == 0) {
+        wq_alert(self, @"App Not Available",
+                 @"WQ Files cannot resolve this application's data container.");
+        return;
+    }
+    WQPatchBundlePickerController *picker = [[WQPatchBundlePickerController alloc]
+        initWithBundleIDs:_availableBundleIDs
+        selectedBundleIDs:_selectedBundleIDs.array
+        completion:^(NSArray<NSString *> *bundleIDs) {
+            self->_selectedBundleIDs = [NSMutableOrderedSet orderedSetWithArray:bundleIDs];
+            [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1]
+                          withRowAnimation:UITableViewRowAnimationAutomatic];
+        }];
+    [self.navigationController pushViewController:picker animated:YES];
+}
+
+- (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    return indexPath.section == 1 && (NSUInteger)indexPath.row < _selectedBundleIDs.count;
+}
+
+- (void)tableView:(UITableView *)tableView
+commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
+forRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    if (editingStyle != UITableViewCellEditingStyleDelete || indexPath.section != 1 ||
+        (NSUInteger)indexPath.row >= _selectedBundleIDs.count) return;
+    [_selectedBundleIDs removeObjectAtIndex:(NSUInteger)indexPath.row];
+    [tableView reloadSections:[NSIndexSet indexSetWithIndex:1]
+             withRowAnimation:UITableViewRowAnimationAutomatic];
+}
+
+- (void)updateTextField:(UITextField *)field
+{
+    NSString *value = field.text ?: @"";
+    if (field.tag == 0) _projectName = value;
+    else if (field.tag == 1) _author = value;
+    else _password = value;
+}
+
+- (void)privatePatchChanged:(UISwitch *)sender
+{
+    _isPrivate = sender.isOn;
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)textField
+{
+    [textField resignFirstResponder];
+    return YES;
+}
+
+- (void)createPatch
+{
+    _projectName = [_projectName stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    _author = [_author stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (_isPrivate && !_password.length) {
+        wq_alert(self, @"Private Patch", @"A private patch requires a password.");
+        return;
+    }
+    if (_completion) {
+        _completion(_projectName, _author, _selectedBundleIDs.array, _isPrivate, _password);
+    }
+}
+
+- (void)cancel
+{
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+@end
+
+@interface WQPatchRulesViewController : UITableViewController
+@property (nonatomic, copy) NSArray<NSDictionary *> *rules;
+@property (nonatomic, copy) void (^operationHandler)(NSDictionary *, BOOL, UIViewController *, void (^)(BOOL));
+- (instancetype)initWithRules:(NSArray<NSDictionary *> *)rules;
+@end
+
+@implementation WQPatchRulesViewController
+
+- (instancetype)initWithRules:(NSArray<NSDictionary *> *)rules
+{
+    if ((self = [super initWithStyle:UITableViewStyleInsetGrouped])) {
+        _rules = [rules copy];
+        self.title = WQLocalizedNullable(@"Patch Files");
+    }
+    return self;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
+{
+    return MAX((NSInteger)self.rules.count, 1);
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"WQPatchRule"]
+        ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"WQPatchRule"];
+    if (!self.rules.count) {
+        cell.textLabel.text = WQLocalizedNullable(@"No patch files");
+        cell.detailTextLabel.text = nil;
+        cell.imageView.image = [UIImage systemImageNamed:@"doc"];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        return cell;
+    }
+    NSDictionary *rule = self.rules[indexPath.row];
+    NSString *bundleID = rule[@"bundleID"] ?: @"";
+    NSString *relativePath = rule[@"relativePath"] ?: @"";
+    NSString *state = rule[@"operationState"] ?: @"ready";
+    NSString *operationError = rule[@"operationError"] ?: @"";
+    cell.textLabel.text = rule[@"filename"] ?: relativePath.lastPathComponent;
+    NSString *details = [NSString stringWithFormat:@"%@ · %@ · %@",
+                         bundleID, relativePath, state];
+    cell.detailTextLabel.text = operationError.length
+        ? [NSString stringWithFormat:@"%@ · %@", details, operationError]
+        : details;
+    cell.imageView.image = [UIImage systemImageNamed:
+                            [state isEqualToString:@"restore_available"]
+                                ? @"arrow.uturn.backward.circle"
+                                : @"doc"];
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.row >= self.rules.count) return;
+    NSDictionary *rule = self.rules[indexPath.row];
+    NSString *state = rule[@"operationState"] ?: @"ready";
+    BOOL canRestore = [state isEqualToString:@"restore_available"];
+    if (!canRestore && ![state isEqualToString:@"ready"]) {
+        wq_alert(self, @"Recovery Required",
+                 @"This rule has an incomplete or inconsistent transaction. No new operation was started; recovery evidence is preserved.");
+        return;
+    }
+    NSString *title = canRestore ? @"Restore Original File" : @"Replace Target File";
+    NSString *destination = [NSString stringWithFormat:@"%@\n%@",
+                             rule[@"bundleID"] ?: @"", rule[@"relativePath"] ?: @""];
+    UIAlertController *sheet = wq_alert_controller(title, destination, UIAlertControllerStyleActionSheet);
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:wq_alert_action(canRestore ? @"Restore Original" : @"Replace File",
+                                     canRestore ? UIAlertActionStyleDestructive : UIAlertActionStyleDefault,
+                                     ^(UIAlertAction *__unused action) {
+        WQPatchRulesViewController *strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.operationHandler) return;
+        [strongSelf.operationHandler(rule, canRestore, strongSelf, ^(BOOL success) {
+            if (!success) return;
+            NSMutableArray *rules = [strongSelf.rules mutableCopy];
+            if ([rule[@"restoreOnly"] boolValue] && canRestore) {
+                [rules removeObjectAtIndex:indexPath.row];
+                strongSelf.rules = rules;
+                [strongSelf.tableView deleteRowsAtIndexPaths:@[indexPath]
+                                            withRowAnimation:UITableViewRowAnimationAutomatic];
+                return;
+            }
+            NSMutableDictionary *updated = [rule mutableCopy];
+            updated[@"operationState"] = canRestore ? @"ready" : @"restore_available";
+            rules[indexPath.row] = updated;
+            strongSelf.rules = rules;
+            [strongSelf.tableView reloadRowsAtIndexPaths:@[indexPath]
+                                        withRowAnimation:UITableViewRowAnimationAutomatic];
+        }];
+    })];
+    [sheet addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
+    sheet.popoverPresentationController.sourceView = [tableView cellForRowAtIndexPath:indexPath] ?: self.view;
+    sheet.popoverPresentationController.sourceRect = sheet.popoverPresentationController.sourceView.bounds;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+@end
+
+@interface WQInstalledViewController ()
+- (void)showPatchRulesAtPath:(NSString *)path source:(UIView *)source;
+- (void)loadPatchRulesAtPath:(NSString *)path password:(NSString *)password source:(UIView *)source;
+- (void)performPatchRuleOperationAtPath:(NSString *)path
+                                   rule:(NSDictionary *)rule
+                             restoring:(BOOL)restoring
+                              password:(NSString *)password
+                             presenter:(UIViewController *)presenter
+                            completion:(void (^)(BOOL))completion;
+@end
+
+@implementation WQInstalledViewController {
+    NSMutableArray<NSString *> *_patchPaths;
+    NSDictionary<NSString *, NSDictionary *> *_patchStates;
+    UISearchController *_search;
+    NSString *_query;
+}
+
+- (instancetype)init
+{
+    if ((self = [super initWithStyle:UITableViewStyleInsetGrouped])) {
+        _patchPaths = [NSMutableArray new];
+        _patchStates = @{};
+        _query = @"";
+    }
+    return self;
+}
+
+- (void)viewDidLoad
+{
+    [super viewDidLoad];
+    self.title = WQLocalizedNullable(@"Installed");
+    self.navigationController.navigationBar.prefersLargeTitles = YES;
+    self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
+                                                                                           target:self
+                                                                                           action:@selector(showAddMenu)];
+    _search = [[UISearchController alloc] initWithSearchResultsController:nil];
+    _search.searchResultsUpdater = self;
+    _search.obscuresBackgroundDuringPresentation = NO;
+    _search.searchBar.placeholder = WQLocalizedNullable(@"Search patches");
+    self.navigationItem.searchController = _search;
+    self.navigationItem.hidesSearchBarWhenScrolling = NO;
+}
+
+- (void)viewWillAppear:(BOOL)animated
+{
+    [super viewWillAppear:animated];
+    [self reloadPatches];
+}
+
+- (void)reloadPatches
+{
+    [_patchPaths removeAllObjects];
+    NSURL *documents = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+    NSURL *root = [documents URLByAppendingPathComponent:@"Patches" isDirectory:YES];
+    NSArray<NSURL *> *urls = [NSFileManager.defaultManager contentsOfDirectoryAtURL:root
+                                                        includingPropertiesForKeys:@[NSURLIsDirectoryKey]
+                                                                           options:0
+                                                                             error:nil] ?: @[];
+    for (NSURL *url in urls) {
+        NSString *ext = url.pathExtension.lowercaseString;
+        if ([ext isEqualToString:@"3105"] || [ext isEqualToString:@"3105pass"] || [ext isEqualToString:@"tendies"]) {
+            [_patchPaths addObject:url.path];
+        }
+    }
+    [_patchPaths sortUsingSelector:@selector(caseInsensitiveCompare:)];
+    NSArray<NSString *> *paths = [_patchPaths copy];
+    _patchStates = @{};
+    [self.tableView reloadData];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSMutableDictionary<NSString *, NSDictionary *> *states = [NSMutableDictionary new];
+        for (NSString *path in paths) {
+            NSString *extension = path.pathExtension.lowercaseString;
+            if ([extension isEqualToString:@"tendies"]) continue;
+            NSDictionary *info = [WQPatchManager inspectPatchWithPath:path];
+            if (!info) {
+                states[path] = @{@"state": @"invalid", @"detail": @"Package validation failed."};
+                continue;
+            }
+            if ([info[@"isPasswordProtected"] boolValue]) {
+                states[path] = @{@"state": @"protected", @"detail": @"Enter its password to inspect target files."};
+                continue;
+            }
+            NSArray<NSString *> *bundles = info[@"bundleIdentifiers"];
+            NSString *targetFailure = nil;
+            NSDictionary<NSString *, NSString *> *containers =
+                wq_patch_application_containers(bundles, &targetFailure);
+            if (!containers) {
+                states[path] = @{@"state": @"unavailable",
+                                 @"detail": targetFailure ?: @"An authorized application container is unavailable."};
+                continue;
+            }
+            NSError *error = nil;
+            NSDictionary *status = [WQPatchManager installationStatusWithPath:path
+                                                                  containers:containers
+                                                                     password:@""
+                                                                        error:&error];
+            if (status) states[path] = status;
+            else states[path] = @{@"state": @"unavailable",
+                                  @"detail": error.localizedDescription ?: @"Installation state could not be inspected."};
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if ([self->_patchPaths isEqualToArray:paths]) {
+                self->_patchStates = states;
+                [self.tableView reloadData];
+            }
+        });
+    });
+}
+
+- (NSArray<NSString *> *)visiblePaths
+{
+    if (_query.length == 0) return _patchPaths;
+    NSMutableArray<NSString *> *result = [NSMutableArray new];
+    for (NSString *path in _patchPaths) {
+        NSDictionary *info = [WQPatchManager inspectPatchWithPath:path];
+        NSString *displayName = wq_patch_display_name(path, info);
+        if ([displayName localizedCaseInsensitiveContainsString:_query]) [result addObject:path];
+    }
+    return result;
+}
+
+- (void)updateSearchResultsForSearchController:(UISearchController *)searchController
+{
+    _query = searchController.searchBar.text ?: @"";
+    [self.tableView reloadData];
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
+{
+    NSArray *visible = [self visiblePaths];
+    if (!visible.count) return 1;
+    return visible.count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"WQInstalledPatch"]
+        ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"WQInstalledPatch"];
+    NSArray *visible = [self visiblePaths];
+    if (!visible.count) {
+        cell.textLabel.text = WQLocalizedNullable(@"No patches installed");
+        cell.detailTextLabel.text = WQLocalizedNullable(@"Create or import a patch to get started.");
+        cell.imageView.image = [UIImage systemImageNamed:@"shippingbox"];
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
+    }
+    NSString *path = visible[indexPath.row];
+    NSDictionary *info = [WQPatchManager inspectPatchWithPath:path];
+    NSDictionary *state = _patchStates[path];
+    NSString *ext = path.pathExtension.lowercaseString;
+    cell.textLabel.text = wq_patch_display_name(path, info);
+    if (![ext isEqualToString:@"tendies"] && !info) {
+        cell.detailTextLabel.text = WQLocalizedNullable(@"Invalid or unsupported patch package.");
+        cell.imageView.image = [UIImage systemImageNamed:@"exclamationmark.triangle"];
+    } else if ([ext isEqualToString:@"tendies"]) {
+        cell.detailTextLabel.text = WQLocalizedNullable(@"3105 wallpaper patch");
+        cell.imageView.image = [UIImage systemImageNamed:@"photo.on.rectangle"];
+    } else if ([ext isEqualToString:@"3105pass"]) {
+        cell.detailTextLabel.text = WQLocalizedNullable(@"Protected 3105 patch");
+        cell.imageView.image = [UIImage systemImageNamed:@"lock.shield"];
+    } else {
+        cell.detailTextLabel.text = WQLocalizedNullable(@"3105 patch");
+        cell.imageView.image = [UIImage systemImageNamed:@"shippingbox"];
+    }
+    if (state) {
+        NSString *stateName = state[@"state"] ?: @"unknown";
+        NSString *detail = state[@"detail"] ?: @"";
+        cell.detailTextLabel.text = detail.length
+            ? [NSString stringWithFormat:@"%@ · %@", stateName, detail]
+            : stateName;
+        if ([stateName isEqualToString:@"installed"]) {
+            cell.imageView.image = [UIImage systemImageNamed:@"checkmark.circle"];
+        } else if ([stateName isEqualToString:@"not_installed"]) {
+            cell.imageView.image = [UIImage systemImageNamed:@"shippingbox"];
+        } else if ([stateName isEqualToString:@"recovery_required"] ||
+                   [stateName isEqualToString:@"modified"] ||
+                   [stateName isEqualToString:@"invalid"]) {
+            cell.imageView.image = [UIImage systemImageNamed:@"exclamationmark.triangle"];
+        }
+    }
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    NSArray *visible = [self visiblePaths];
+    if (!visible.count || indexPath.row >= (NSInteger)visible.count) return;
+    [self showPatchMenuAt:visible[indexPath.row] source:[tableView cellForRowAtIndexPath:indexPath]];
+}
+
+- (void)showAddMenu
+{
+    UIAlertController *sheet = wq_alert_controller(@"Installed", nil, UIAlertControllerStyleActionSheet);
+    [sheet addAction:wq_alert_action(@"New Patch", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
+        [self showCreatePatchAlertPrivate:NO];
+    })];
+    [sheet addAction:wq_alert_action(@"New Private Patch", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
+        [self showCreatePatchAlertPrivate:YES];
+    })];
+    [sheet addAction:wq_alert_action(@"WallpaperLab", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
+        [self.navigationController pushViewController:[WQWallpaperLabViewController new] animated:YES];
+    })];
+    [sheet addAction:wq_alert_action(@"Import .3105", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
+        [self presentPickerForExtensions:@[@"3105"]];
+    })];
+    [sheet addAction:wq_alert_action(@"Import .tendies", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
+        [self presentPickerForExtensions:@[@"tendies"]];
+    })];
+    [sheet addAction:wq_alert_action(@"Import .3105pass", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
+        [self presentPickerForExtensions:@[@"3105pass"]];
+    })];
+    [sheet addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
+    sheet.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItem;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)showCreatePatchAlertPrivate:(BOOL)isPrivate
+{
+    NSArray<NSString *> *availableBundleIDs = wq_patch_application_bundle_identifiers();
+    __weak typeof(self) weakSelf = self;
+    WQPatchCreateViewController *form = [[WQPatchCreateViewController alloc]
+        initWithBundleIDs:availableBundleIDs
+        isPrivate:isPrivate
+        completion:^(NSString *name, NSString *author, NSArray<NSString *> *bundleIDs,
+                     BOOL privatePatch, NSString *password) {
+            WQInstalledViewController *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            NSString *targetFailure = nil;
+            NSDictionary<NSString *, NSString *> *containers =
+                wq_patch_application_containers(bundleIDs, &targetFailure);
+            if (!containers) {
+                wq_alert(form, @"App Not Available",
+                         WQVerbatim(targetFailure ?: @"An authorized application container is unavailable."));
+                return;
+            }
+            for (NSString *container in containers.allValues) {
+                if (!wq_grant(container)) {
+                    wq_alert(form, @"Access Unavailable",
+                             @"WQ Files could not obtain authorized access to this container.");
+                    return;
+                }
+            }
+
+            [strongSelf dismissViewControllerAnimated:YES completion:^{
+                UIAlertController *progress = wq_alert_controller(
+                    @"Creating Patch",
+                    nil,
+                    UIAlertControllerStyleAlert
+                );
+                [strongSelf presentViewController:progress animated:YES completion:^{
+                    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                        NSError *error = nil;
+                        NSString *package = [WQPatchManager createPatchWithBundleIDs:bundleIDs
+                                                                               name:name
+                                                                             author:author
+                                                                          isPrivate:privatePatch
+                                                                           password:password
+                                                                              error:&error];
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            [progress dismissViewControllerAnimated:YES completion:^{
+                                if (!package) {
+                                    wq_alert(strongSelf, @"Patch Creation Failed",
+                                             WQVerbatim(error.localizedDescription ?: @"Unknown error"));
+                                    return;
+                                }
+                                [strongSelf reloadPatches];
+                                UIAlertController *done = wq_alert_controller(
+                                    @"Patch Created",
+                                    package.lastPathComponent,
+                                    UIAlertControllerStyleAlert
+                                );
+                                NSString *workspace = [WQPatchManager workspacePathForPatchPath:package];
+                                if (workspace.length) {
+                                    [done addAction:wq_alert_action(@"Edit Workspace", UIAlertActionStyleDefault,
+                                                                    ^(UIAlertAction *__unused action) {
+                                        WQDirViewController *editor = [[WQDirViewController alloc]
+                                            initWithPath:workspace
+                                                   title:name];
+                                        [strongSelf.navigationController pushViewController:editor animated:YES];
+                                    })];
+                                }
+                                [done addAction:wq_alert_action(@"Done", UIAlertActionStyleCancel, nil)];
+                                [strongSelf presentViewController:done animated:YES completion:nil];
+                            }];
+                        });
+                    });
+                }];
+            }];
+        }];
+    UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:form];
+    navigation.modalPresentationStyle = UIModalPresentationPageSheet;
+    UISheetPresentationController *sheet = navigation.sheetPresentationController;
+    if (sheet) {
+        sheet.detents = @[UISheetPresentationControllerDetent.largeDetent];
+        sheet.prefersGrabberVisible = YES;
+    }
+    [self presentViewController:navigation animated:YES completion:nil];
+}
+
+- (void)presentPickerForExtensions:(NSArray<NSString *> *)extensions
+{
+    NSMutableArray<UTType *> *types = [NSMutableArray new];
+    for (NSString *extension in extensions) {
+        UTType *type = [UTType typeWithFilenameExtension:extension];
+        if (type) [types addObject:type];
+    }
+    [types addObject:UTTypeData];
+    UIDocumentPickerViewController *picker =
+        [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:YES];
+    picker.delegate = self;
+    picker.allowsMultipleSelection = NO;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
+{
+    NSURL *source = urls.firstObject;
+    if (!source) return;
+    if ([source.pathExtension.lowercaseString isEqualToString:@"tendies"]) {
+        UIAlertController *loading = wq_alert_controller(
+            @"Importing Wallpaper",
+            @"Inspecting the .tendies package…",
+            UIAlertControllerStyleAlert
+        );
+        UIActivityIndicatorView *spinner =
+            [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+        spinner.translatesAutoresizingMaskIntoConstraints = NO;
+        [spinner startAnimating];
+        [loading.view addSubview:spinner];
+        [NSLayoutConstraint activateConstraints:@[
+            [spinner.centerXAnchor constraintEqualToAnchor:loading.view.centerXAnchor],
+            [spinner.bottomAnchor constraintEqualToAnchor:loading.view.bottomAnchor constant:-20]
+        ]];
+        [self presentViewController:loading animated:YES completion:nil];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            BOOL accessing = [source startAccessingSecurityScopedResource];
+            NSError *error = nil;
+            NSString *copy = [WQWallpaperLabManager importPackageAtPath:source.path error:&error];
+            if (accessing) [source stopAccessingSecurityScopedResource];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [loading dismissViewControllerAnimated:YES completion:^{
+                    if (copy) {
+                        WQWallpaperLabViewController *wallpaperLab = [WQWallpaperLabViewController new];
+                        [self.navigationController pushViewController:wallpaperLab animated:YES];
+                    } else {
+                        wq_alert(self, @"Wallpaper Import Failed",
+                                 WQVerbatim(error.localizedDescription ?: @"The .tendies package could not be inspected."));
+                    }
+                }];
+            });
+        });
+        return;
+    }
+    // .3105pass is accepted only if the payload has the same authenticated
+    // 3105 magic and envelope; otherwise the normal import validation rejects it.
+    NSError *error = nil;
+    NSString *copy = [WQPatchManager importPatchWithSourcePath:source.path error:&error];
+    if (!copy) {
+        wq_alert(self, @"Import Failed", WQVerbatim(error.localizedDescription ?: @"Unknown error"));
+        return;
+    }
+    NSDictionary *summary = [WQPatchManager inspectPatchWithPath:copy];
+    if (!summary) {
+        [WQPatchManager deletePatchWithPath:copy error:nil];
+        wq_alert(self, @"Import Failed", @"Invalid or unsupported patch package.");
+        return;
+    }
+    UIAlertController *password = wq_alert_controller(@"Validate Patch", copy.lastPathComponent, UIAlertControllerStyleAlert);
+    [password addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = WQLocalizedNullable(@"Password (leave blank for public)");
+        field.secureTextEntry = YES;
+    }];
+    [password addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, ^(UIAlertAction *__unused a) {
+        [WQPatchManager deletePatchWithPath:copy error:nil];
+    })];
+    __weak UIAlertController *weakPassword = password;
+    [password addAction:wq_alert_action(@"Import", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
+        NSString *value = weakPassword.textFields.firstObject.text ?: @"";
+        NSError *validateError = nil;
+        if ([WQPatchManager validatePatchWithPath:copy password:value error:&validateError]) {
+            [self reloadPatches];
+            wq_alert(self, @"Patch Imported", copy.lastPathComponent);
+        } else {
+            [WQPatchManager deletePatchWithPath:copy error:nil];
+            wq_alert(self, @"Import Failed", WQVerbatim(validateError.localizedDescription ?: @"Invalid password."));
+        }
+    })];
+    [self presentViewController:password animated:YES completion:nil];
+}
+
+- (void)showPatchMenuAt:(NSString *)path source:(UIView *)source
+{
+    NSDictionary *info = [WQPatchManager inspectPatchWithPath:path];
+    BOOL hidesMetadata = wq_patch_hides_package_metadata(path, info);
+    NSString *displayName = wq_patch_display_name(path, info);
+    UIAlertController *sheet = wq_alert_controller(displayName, nil, UIAlertControllerStyleActionSheet);
+    NSString *workspace = [WQPatchManager workspacePathForPatchPath:path];
+    if (workspace.length) {
+        [sheet addAction:wq_alert_action(@"Edit Workspace", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
+            WQDirViewController *editor = [[WQDirViewController alloc] initWithPath:workspace
+                                                                              title:displayName];
+            [self.navigationController pushViewController:editor animated:YES];
+        })];
+    }
+    [sheet addAction:wq_alert_action(@"Info", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
+        [self inspectInstallationStatusAtPath:path];
+    })];
+    if (workspace.length || !hidesMetadata) {
+        [sheet addAction:wq_alert_action(@"Patch Files", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
+            [self showPatchRulesAtPath:path source:source];
+        })];
+    }
+    if (!hidesMetadata) {
+        [sheet addAction:wq_alert_action(@"Open in Files", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
+            WQDirViewController *files = [[WQDirViewController alloc] initWithPath:[path stringByDeletingLastPathComponent]
+                                                                             title:displayName];
+            [self.navigationController pushViewController:files animated:YES];
+        })];
+    }
+    [sheet addAction:wq_alert_action(@"Export .3105", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
+        [self exportPatchAtPath:path source:source];
+    })];
+    [sheet addAction:wq_alert_action(@"Apply Patch…", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
+        [self askBundleAndPasswordFor:path restoring:NO source:source];
+    })];
+    [sheet addAction:wq_alert_action(@"Restore Patch…", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
+        [self askBundleAndPasswordFor:path restoring:YES source:source];
+    })];
+    [sheet addAction:wq_alert_action(@"Delete", UIAlertActionStyleDestructive, ^(UIAlertAction *__unused a) {
+        UIAlertController *confirm = wq_alert_controller(@"Delete Patch", displayName, UIAlertControllerStyleAlert);
+        [confirm addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
+        [confirm addAction:wq_alert_action(@"Delete", UIAlertActionStyleDestructive, ^(UIAlertAction *__unused b) {
+            NSError *error = nil;
+            if ([WQPatchManager deletePatchWithPath:path error:&error]) [self reloadPatches];
+            else wq_alert(self, @"Delete Failed", WQVerbatim(error.localizedDescription ?: @"Unknown error"));
+        })];
+        [self presentViewController:confirm animated:YES completion:nil];
+    })];
+    [sheet addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
+    sheet.popoverPresentationController.sourceView = source ?: self.view;
+    sheet.popoverPresentationController.sourceRect = (source ?: self.view).bounds;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)showPatchRulesAtPath:(NSString *)path source:(UIView *)source
+{
+    NSDictionary *info = [WQPatchManager inspectPatchWithPath:path];
+    if (!info) {
+        wq_alert(self, @"Patch Operation Failed", @"Invalid or unsupported patch package.");
+        return;
+    }
+    if (![info[@"isPasswordProtected"] boolValue]) {
+        [self loadPatchRulesAtPath:path password:@"" source:source];
+        return;
+    }
+    UIAlertController *prompt = wq_alert_controller(@"Validate Patch", nil, UIAlertControllerStyleAlert);
+    [prompt addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = WQLocalizedNullable(@"Password");
+        field.secureTextEntry = YES;
+    }];
+    [prompt addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
+    __weak typeof(self) weakSelf = self;
+    __weak UIAlertController *weakPrompt = prompt;
+    [prompt addAction:wq_alert_action(@"Continue", UIAlertActionStyleDefault, ^(UIAlertAction *__unused action) {
+        [weakSelf loadPatchRulesAtPath:path
+                              password:weakPrompt.textFields.firstObject.text ?: @""
+                                source:source];
+    })];
+    [self presentViewController:prompt animated:YES completion:nil];
+}
+
+- (void)loadPatchRulesAtPath:(NSString *)path password:(NSString *)password source:(UIView *)source
+{
+    UIAlertController *progress = wq_alert_controller(@"Patch Files", nil, UIAlertControllerStyleAlert);
+    [self presentViewController:progress animated:YES completion:^{
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *error = nil;
+            NSArray<NSDictionary *> *rules = [WQPatchManager patchRulesWithPath:path
+                                                                        password:password
+                                                                           error:&error];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [progress dismissViewControllerAnimated:YES completion:^{
+                    if (!rules) {
+                        wq_alert(self, @"Patch Operation Failed",
+                                 WQVerbatim(error.localizedDescription ?: @"Patch rules could not be inspected."));
+                        return;
+                    }
+                    WQPatchRulesViewController *controller = [[WQPatchRulesViewController alloc]
+                        initWithRules:rules];
+                    __weak typeof(self) weakSelf = self;
+                    controller.operationHandler = ^(NSDictionary *rule,
+                                                     BOOL restoring,
+                                                     UIViewController *presenter,
+                                                     void (^completion)(BOOL)) {
+                        [weakSelf performPatchRuleOperationAtPath:path
+                                                            rule:rule
+                                                      restoring:restoring
+                                                       password:password
+                                                      presenter:presenter
+                                                     completion:completion];
+                    };
+                    [self.navigationController pushViewController:controller animated:YES];
+                }];
+            });
+        });
+    }];
+    progress.popoverPresentationController.sourceView = source ?: self.view;
+    progress.popoverPresentationController.sourceRect = (source ?: self.view).bounds;
+}
+
+- (void)inspectInstallationStatusAtPath:(NSString *)path
+{
+    NSDictionary *info = [WQPatchManager inspectPatchWithPath:path];
+    if (!info) {
+        wq_alert(self, @"Patch Operation Failed", @"Invalid or unsupported patch package.");
+        return;
+    }
+    if ([info[@"isPasswordProtected"] boolValue]) {
+        UIAlertController *prompt = wq_alert_controller(@"Validate Patch", nil, UIAlertControllerStyleAlert);
+        [prompt addTextFieldWithConfigurationHandler:^(UITextField *field) {
+            field.placeholder = WQLocalizedNullable(@"Password");
+            field.secureTextEntry = YES;
+        }];
+        [prompt addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
+        __weak typeof(self) weakSelf = self;
+        __weak UIAlertController *weakPrompt = prompt;
+        [prompt addAction:wq_alert_action(@"Validate Patch", UIAlertActionStyleDefault, ^(UIAlertAction *__unused action) {
+            [weakSelf inspectInstallationStatusAtPath:path
+                                             password:weakPrompt.textFields.firstObject.text ?: @""];
+        })];
+        [self presentViewController:prompt animated:YES completion:nil];
+        return;
+    }
+    [self inspectInstallationStatusAtPath:path password:@""];
+}
+
+- (void)inspectInstallationStatusAtPath:(NSString *)path password:(NSString *)password
+{
+    NSError *bundleError = nil;
+    NSArray<NSString *> *bundleIDs = [WQPatchManager bundleIdentifiersForPatchWithPath:path
+                                                                                  password:password
+                                                                                     error:&bundleError];
+    if (!bundleIDs) {
+        wq_alert(self, @"Patch Operation Failed",
+                 WQVerbatim(bundleError.localizedDescription ?: @"The patch targets could not be read."));
+        return;
+    }
+    NSString *targetFailure = nil;
+    NSDictionary<NSString *, NSString *> *containers =
+        wq_patch_application_containers(bundleIDs, &targetFailure);
+    if (!containers) {
+        wq_alert(self, @"Validate Patch",
+                 WQVerbatim(targetFailure ?: @"An authorized application container is unavailable."));
+        return;
+    }
+    for (NSString *container in containers.allValues) {
+        if (!wq_grant(container)) {
+            wq_alert(self, @"Access Unavailable", @"WQ Files could not obtain authorized access to this container.");
+            return;
+        }
+    }
+    UIAlertController *progress = wq_alert_controller(
+        @"Validate Patch",
+        nil,
+        UIAlertControllerStyleAlert
+    );
+    [self presentViewController:progress animated:YES completion:^{
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *error = nil;
+            NSDictionary *report = [WQPatchManager installationStatusWithPath:path
+                                                                  containers:containers
+                                                                     password:password
+                                                                        error:&error];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [progress dismissViewControllerAnimated:YES completion:^{
+                    if (!report) {
+                        wq_alert(self, @"Patch Operation Failed",
+                                 WQVerbatim(error.localizedDescription ?: @"The installation state could not be inspected."));
+                        return;
+                    }
+                    NSString *state = report[@"state"] ?: @"unknown";
+                    NSString *detail = report[@"detail"] ?: @"";
+                    wq_alert(self, @"Validate Patch",
+                             WQVerbatim(detail.length
+                                 ? [NSString stringWithFormat:@"%@\n\n%@", state, detail]
+                                 : state));
+                    [self reloadPatches];
+                }];
+            });
+        });
+    }];
+}
+
+- (void)exportPatchAtPath:(NSString *)path source:(UIView *)source
+{
+    NSDictionary *info = [WQPatchManager inspectPatchWithPath:path];
+    BOOL protected = [info[@"isPasswordProtected"] boolValue];
+    if (protected) {
+        UIAlertController *password = wq_alert_controller(@"Export .3105", nil, UIAlertControllerStyleAlert);
+        [password addTextFieldWithConfigurationHandler:^(UITextField *field) {
+            field.placeholder = WQLocalizedNullable(@"Password");
+            field.secureTextEntry = YES;
+        }];
+        [password addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
+        __weak UIAlertController *weakPassword = password;
+        __weak typeof(self) weakSelf = self;
+        [password addAction:wq_alert_action(@"Export", UIAlertActionStyleDefault, ^(UIAlertAction *__unused action) {
+            [weakSelf exportPatchAtPath:path password:weakPassword.textFields.firstObject.text ?: @"" source:source];
+        })];
+        [self presentViewController:password animated:YES completion:nil];
+        return;
+    }
+    [self exportPatchAtPath:path password:@"" source:source];
+}
+
+- (void)exportPatchAtPath:(NSString *)path password:(NSString *)password source:(UIView *)source
+{
+    NSString *temporaryPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                               [NSString stringWithFormat:@"%@.%@", NSUUID.UUID.UUIDString,
+                                [path.pathExtension.lowercaseString isEqualToString:@"3105pass"] ? @"3105pass" : @"3105"]];
+    UIAlertController *progress = wq_alert_controller(@"Exporting Patch", @"Preparing the current workspace snapshot…",
+                                                      UIAlertControllerStyleAlert);
+    [self presentViewController:progress animated:YES completion:^{
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *error = nil;
+            BOOL exported = [WQPatchManager exportPatchWithPath:path password:password
+                                                destinationPath:temporaryPath error:&error];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [progress dismissViewControllerAnimated:YES completion:^{
+                    if (!exported) {
+                        wq_alert(self, @"Export Failed", WQVerbatim(error.localizedDescription ?: @"Unknown error"));
+                        return;
+                    }
+                    UIActivityViewController *share = [[UIActivityViewController alloc]
+                        initWithActivityItems:@[[NSURL fileURLWithPath:temporaryPath]]
+                        applicationActivities:nil];
+                    share.completionWithItemsHandler = ^(__unused UIActivityType activityType, __unused BOOL completed,
+                                                         __unused NSArray *returnedItems, __unused NSError *shareError) {
+                        [NSFileManager.defaultManager removeItemAtPath:temporaryPath error:nil];
+                    };
+                    share.popoverPresentationController.sourceView = source ?: self.view;
+                    share.popoverPresentationController.sourceRect = (source ?: self.view).bounds;
+                    [self presentViewController:share animated:YES completion:nil];
+                }];
+            });
+        });
+    }];
+}
+
+- (void)askBundleAndPasswordFor:(NSString *)path restoring:(BOOL)restoring source:(UIView *)source
+{
+    if ([path.pathExtension.lowercaseString isEqualToString:@"tendies"]) {
+        [self.navigationController pushViewController:[WQWallpaperLabViewController new] animated:YES];
+        return;
+    }
+    NSDictionary *info = [WQPatchManager inspectPatchWithPath:path];
+    if (!info) {
+        wq_alert(self, @"Patch Operation Failed", @"Invalid or unsupported patch package.");
+        return;
+    }
+    if (![info[@"isPasswordProtected"] boolValue]) {
+        [self performPatchOperationAtPath:path restoring:restoring password:@"" source:source];
+        return;
+    }
+    UIAlertController *alert = wq_alert_controller(
+        restoring ? @"Restore Patch" : @"Apply Patch",
+        nil,
+        UIAlertControllerStyleAlert
+    );
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = WQLocalizedNullable(@"Password");
+        field.secureTextEntry = YES;
+    }];
+    [alert addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:wq_alert_action(restoring ? @"Restore" : @"Apply", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
+        NSString *password = weakAlert.textFields.firstObject.text ?: @"";
+        [self performPatchOperationAtPath:path restoring:restoring password:password source:source];
+    })];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)performPatchOperationAtPath:(NSString *)path
+                          restoring:(BOOL)restoring
+                           password:(NSString *)password
+                             source:(UIView *)source
+{
+    NSError *bundleError = nil;
+    NSArray<NSString *> *bundleIDs = [WQPatchManager bundleIdentifiersForPatchWithPath:path
+                                                                                  password:password
+                                                                                     error:&bundleError];
+    if (!bundleIDs) {
+        wq_alert(self, @"Patch Operation Failed",
+                 WQVerbatim(bundleError.localizedDescription ?: @"Patch targets could not be read."));
+        return;
+    }
+    NSDictionary *packageInfo = [WQPatchManager inspectPatchWithPath:path];
+    BOOL hidesMetadata = wq_patch_hides_package_metadata(path, packageInfo);
+    NSString *displayName = wq_patch_display_name(path, packageInfo);
+    NSString *targetFailure = nil;
+    NSDictionary<NSString *, NSString *> *containers =
+        wq_patch_application_containers(bundleIDs, &targetFailure);
+    if (!containers) {
+        wq_alert(self, @"App Not Available",
+                 WQVerbatim(targetFailure ?: @"An authorized application container is unavailable."));
+        return;
+    }
+    for (NSString *container in containers.allValues) {
+        if (!wq_grant(container)) {
+            wq_alert(self, @"Access Unavailable",
+                     @"WQ Files could not obtain authorized access to this container.");
+            return;
+        }
+    }
+
+    UIAlertController *progress = wq_alert_controller(
+        restoring ? @"Restoring Patch" : @"Applying Patch",
+        nil,
+        UIAlertControllerStyleAlert
+    );
+    [self presentViewController:progress animated:YES completion:^{
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *error = nil;
+            BOOL ok = restoring
+                ? [WQPatchManager restorePatchWithPath:path containers:containers password:password error:&error]
+                : [WQPatchManager applyPatchWithPath:path containers:containers password:password error:&error];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [progress dismissViewControllerAnimated:YES completion:^{
+                    if (ok) {
+                        wq_alert(self, restoring ? @"Patch Restored" : @"Patch Applied",
+                                 hidesMetadata
+                                    ? displayName
+                                    : [NSString stringWithFormat:@"%@\n%@",
+                                       path.lastPathComponent, [bundleIDs componentsJoinedByString:@", "]]);
+                        [self reloadPatches];
+                    } else {
+                        wq_alert(self, @"Patch Operation Failed",
+                                 WQVerbatim(error.localizedDescription ?: @"Unknown error"));
+                    }
+                }];
+            });
+        });
+    }];
+    progress.popoverPresentationController.sourceView = source ?: self.view;
+    progress.popoverPresentationController.sourceRect = (source ?: self.view).bounds;
+}
+
+- (void)performPatchRuleOperationAtPath:(NSString *)path
+                                   rule:(NSDictionary *)rule
+                             restoring:(BOOL)restoring
+                              password:(NSString *)password
+                             presenter:(UIViewController *)presenter
+                            completion:(void (^)(BOOL))completion
+{
+    NSString *ruleID = rule[@"ruleID"];
+    NSString *bundleID = rule[@"bundleID"];
+    NSString *relativePath = rule[@"relativePath"];
+    if (![ruleID isKindOfClass:NSString.class] || ![bundleID isKindOfClass:NSString.class] ||
+        ![relativePath isKindOfClass:NSString.class]) {
+        wq_alert(presenter, @"Patch Operation Failed", @"The patch rule is invalid.");
+        if (completion) completion(NO);
+        return;
+    }
+    NSString *targetFailure = nil;
+    NSDictionary<NSString *, NSString *> *containers =
+        wq_patch_application_containers(@[bundleID], &targetFailure);
+    NSString *container = containers[bundleID];
+    if (!container) {
+        wq_alert(presenter, @"App Not Available",
+                 WQVerbatim(targetFailure ?: @"The rule's authorized application container is unavailable."));
+        if (completion) completion(NO);
+        return;
+    }
+    if (!wq_grant(container)) {
+        wq_alert(presenter, @"Access Unavailable",
+                 @"WQ Files could not obtain authorized access to this container.");
+        if (completion) completion(NO);
+        return;
+    }
+
+    UIAlertController *progress = wq_alert_controller(
+        restoring ? @"Restoring Original File" : @"Replacing Patch File",
+        nil,
+        UIAlertControllerStyleAlert
+    );
+    [presenter presentViewController:progress animated:YES completion:^{
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *error = nil;
+            BOOL success = restoring
+                ? [WQPatchManager restorePatchRuleWithPath:path
+                                                     ruleID:ruleID
+                                                   bundleID:bundleID
+                                                   container:container
+                                                    password:password
+                                                       error:&error]
+                : [WQPatchManager applyPatchRuleWithPath:path
+                                                   ruleID:ruleID
+                                                 bundleID:bundleID
+                                                 container:container
+                                                  password:password
+                                                     error:&error];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [progress dismissViewControllerAnimated:YES completion:^{
+                    if (success) {
+                        NSString *message = [NSString stringWithFormat:@"%@\n%@\n%@",
+                                             rule[@"filename"] ?: relativePath.lastPathComponent,
+                                             bundleID,
+                                             relativePath];
+                        wq_alert(presenter,
+                                 restoring ? @"Original File Restored" : @"Patch File Applied",
+                                 message);
+                        [self reloadPatches];
+                    } else {
+                        wq_alert(presenter, @"Patch Operation Failed",
+                                 WQVerbatim(error.localizedDescription ?: @"Unknown error"));
+                    }
+                    if (completion) completion(success);
+                }];
+            });
+        });
+    }];
+}
+
+@end
+
+#pragma mark - WallpaperLab
+
+@implementation WQWallpaperLabViewController {
+    NSArray<NSDictionary *> *_packages;
+    NSArray<NSDictionary *> *_receipts;
+    NSDictionary *_accessReport;
+    NSString *_loadError;
+    NSString *_operationStatus;
+    BOOL _loading;
+    BOOL _operationInProgress;
+}
+
+- (void)viewDidLoad
+{
+    [super viewDidLoad];
+    self.title = WQLocalizedNullable(@"WallpaperLab");
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 58;
+    self.navigationItem.rightBarButtonItems = @[
+        [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(@"Reset")
+                                         style:UIBarButtonItemStylePlain
+                                        target:self action:@selector(confirmReset)],
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
+                                                       target:self action:@selector(importPackage)]
+    ];
+    [self reloadData];
+}
+
+- (void)reloadData
+{
+    if (_loading) return;
+    _loading = YES;
+    [self.tableView reloadData];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *packageError = nil;
+        NSError *receiptError = nil;
+        NSError *accessError = nil;
+        NSArray *packages = [WQWallpaperLabManager packagesWithError:&packageError];
+        NSArray *receipts = [WQWallpaperLabManager receiptsWithError:&receiptError];
+        NSDictionary *access = [WQWallpaperLabManager accessReportWithError:&accessError];
+        NSString *message = packageError.localizedDescription
+            ?: receiptError.localizedDescription
+            ?: accessError.localizedDescription;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_packages = packages ?: @[];
+            self->_receipts = receipts ?: @[];
+            self->_accessReport = access;
+            self->_loadError = message;
+            self->_loading = NO;
+            [self.tableView reloadData];
+        });
+    });
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView
+{
+    return 3;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
+{
+    if (section == 0) return 1;
+    if (section == 1) return MAX(1, (NSInteger)_packages.count);
+    return MAX(1, (NSInteger)_receipts.count);
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section
+{
+    if (section == 0) return WQLocalizedNullable(@"PosterBoard Access");
+    if (section == 1) return WQLocalizedNullable(@"Staged .tendies");
+    return WQLocalizedNullable(@"Install Receipts");
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    static NSString *identifier = @"WallpaperLabCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:identifier];
+    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:identifier];
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    if (indexPath.section == 0) {
+        BOOL canInstall = [_accessReport[@"canInstall"] boolValue];
+        NSString *generation = _accessReport[@"generation"];
+        NSString *denied = [_accessReport[@"deniedExtensions"] componentsJoinedByString:@", "];
+        cell.textLabel.text = _loading ? WQLocalizedNullable(@"Checking PosterBoard access…")
+            : _accessReport ? (canInstall ? WQLocalizedNullable(@"PosterBoard access verified")
+                                         : WQLocalizedNullable(@"PosterBoard is read-only"))
+            : (_loadError ?: WQLocalizedNullable(@"PosterBoard access unavailable"));
+        cell.detailTextLabel.text = _accessReport
+            ? WQLocalizedFormat(@"Generation %@ · %lu descriptors · %lu custom%@",
+                                generation ?: @"?", (unsigned long)[_accessReport[@"descriptorCount"] unsignedIntegerValue],
+                                (unsigned long)[_accessReport[@"customDescriptorCount"] unsignedIntegerValue],
+                                denied.length ? WQLocalizedFormat(@" · denied: %@", denied) : @"")
+            : nil;
+        cell.imageView.image = [UIImage systemImageNamed:canInstall ? @"checkmark.shield" : @"exclamationmark.shield"];
+        cell.imageView.tintColor = canInstall ? UIColor.systemGreenColor : UIColor.systemOrangeColor;
+        return cell;
+    }
+    NSArray<NSDictionary *> *records = indexPath.section == 1 ? _packages : _receipts;
+    if (records.count == 0) {
+        cell.textLabel.text = indexPath.section == 1
+            ? WQLocalizedNullable(@"No staged wallpaper packages")
+            : WQLocalizedNullable(@"No active install receipts");
+        cell.detailTextLabel.text = nil;
+        cell.imageView.image = [UIImage systemImageNamed:indexPath.section == 1 ? @"photo" : @"clock.arrow.circlepath"];
+        return cell;
+    }
+    NSDictionary *record = records[(NSUInteger)indexPath.row];
+    if (indexPath.section == 1) {
+        cell.textLabel.text = record[@"displayName"];
+        cell.detailTextLabel.text = WQLocalizedFormat(
+            @"%lu descriptors · %@",
+            (unsigned long)[record[@"descriptorCount"] unsignedIntegerValue],
+            [NSByteCountFormatter stringFromByteCount:[record[@"totalBytes"] longLongValue]
+                                           countStyle:NSByteCountFormatterCountStyleFile]
+        );
+        cell.imageView.image = [UIImage systemImageNamed:@"photo.on.rectangle.angled"];
+    } else {
+        cell.textLabel.text = WQLocalizedFormat(@"%@ · %@", record[@"status"] ?: @"?",
+                                                record[@"generation"] ?: @"?");
+        cell.detailTextLabel.text = WQLocalizedFormat(
+            @"%@ · %lu descriptors",
+            record[@"createdAt"] ?: [NSDate date],
+            (unsigned long)[record[@"installedDescriptorCount"] unsignedIntegerValue]
+        );
+        cell.imageView.image = [UIImage systemImageNamed:@"clock.arrow.circlepath"];
+    }
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (_loading || indexPath.section == 0) return;
+    NSArray<NSDictionary *> *records = indexPath.section == 1 ? _packages : _receipts;
+    if ((NSUInteger)indexPath.row >= records.count) return;
+    NSDictionary *record = records[(NSUInteger)indexPath.row];
+    if (indexPath.section == 1) [self showPackageActions:record source:[tableView cellForRowAtIndexPath:indexPath]];
+    else if ([record[@"status"] isEqualToString:@"installed"] ||
+             [record[@"status"] isEqualToString:@"preparing"]) {
+        [self confirmRestoreReceipt:record[@"id"]];
+    }
+}
+
+- (void)showPackageActions:(NSDictionary *)package source:(UIView *)source
+{
+    if (_operationInProgress) return;
+    UIAlertController *sheet = wq_alert_controller(
+        WQVerbatim(package[@"displayName"]),
+        nil,
+        UIAlertControllerStyleActionSheet
+    );
+    [sheet addAction:wq_alert_action(@"Install Wallpaper Package", UIAlertActionStyleDestructive, ^(UIAlertAction *__unused action) {
+        [self installPackageAtPath:package[@"path"]];
+    })];
+    [sheet addAction:wq_alert_action(@"Delete Staged Package", UIAlertActionStyleDestructive, ^(UIAlertAction *__unused action) {
+        [self setBusy:YES message:WQLocalizedNullable(@"WallpaperLab operation in progress…")];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *error = nil;
+            BOOL deleted = [WQWallpaperLabManager deletePackageAtPath:package[@"path"] error:&error];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self setBusy:NO message:nil];
+                if (deleted) [self reloadData];
+                else wq_alert(self, @"Wallpaper Delete Failed", WQVerbatim(error.localizedDescription ?: @"Unknown error"));
+            });
+        });
+    })];
+    [sheet addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
+    sheet.popoverPresentationController.sourceView = source ?: self.view;
+    sheet.popoverPresentationController.sourceRect = (source ?: self.view).bounds;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)installPackageAtPath:(NSString *)path
+{
+    if (_operationInProgress) return;
+    UIAlertController *confirm = wq_alert_controller(
+        @"Install Wallpaper Package",
+        @"This writes real descriptors to the authorized PosterBoard container. Continue only on a supported device.",
+        UIAlertControllerStyleAlert
+    );
+    [confirm addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
+    [confirm addAction:wq_alert_action(@"Install", UIAlertActionStyleDestructive, ^(UIAlertAction *__unused action) {
+        [self setBusy:YES message:WQLocalizedNullable(@"WallpaperLab operation in progress…")];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *error = nil;
+            NSDictionary *receipt = [WQWallpaperLabManager installPackageAtPath:path error:&error];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self setBusy:NO message:nil];
+                if (!receipt) {
+                    wq_alert(self, @"Wallpaper Install Failed", WQVerbatim(error.localizedDescription ?: @"Unknown error"));
+                } else {
+                    wq_alert(self, @"Wallpaper Installed",
+                             WQLocalizedFormat(@"%@ descriptors installed. Receipt: %@",
+                                               receipt[@"installedDescriptorCount"], receipt[@"id"]));
+                    [self reloadData];
+                }
+            });
+        });
+    })];
+    [self presentViewController:confirm animated:YES completion:nil];
+}
+
+- (void)confirmRestoreReceipt:(NSString *)receiptID
+{
+    if (_operationInProgress) return;
+    UIAlertController *confirm = wq_alert_controller(@"Restore Wallpaper Backup",
+                                                     @"Remove the descriptors recorded by this install receipt?",
+                                                     UIAlertControllerStyleAlert);
+    [confirm addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
+    [confirm addAction:wq_alert_action(@"Restore", UIAlertActionStyleDestructive, ^(UIAlertAction *__unused action) {
+        [self setBusy:YES message:WQLocalizedNullable(@"WallpaperLab operation in progress…")];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *error = nil;
+            NSDictionary *receipt = [WQWallpaperLabManager restoreReceiptWithID:receiptID error:&error];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self setBusy:NO message:nil];
+                if (!receipt) {
+                    wq_alert(self, @"Wallpaper Restore Failed", WQVerbatim(error.localizedDescription ?: @"Unknown error"));
+                } else {
+                    wq_alert(self, @"Wallpaper Restored", WQLocalizedNullable(@"Installed descriptors were removed; the receipt was retained."));
+                    [self reloadData];
+                }
+            });
+        });
+    })];
+    [self presentViewController:confirm animated:YES completion:nil];
+}
+
+- (void)confirmReset
+{
+    if (_operationInProgress) return;
+    UIAlertController *confirm = wq_alert_controller(
+        @"Reset Custom Wallpapers",
+        WQLocalizedNullable(@"Remove custom descriptors from the verified PosterBoard layout and clear completed install receipts?"),
+        UIAlertControllerStyleAlert
+    );
+    [confirm addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
+    [confirm addAction:wq_alert_action(@"Reset", UIAlertActionStyleDestructive, ^(UIAlertAction *__unused action) {
+        [self setBusy:YES message:WQLocalizedNullable(@"WallpaperLab operation in progress…")];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *error = nil;
+            NSNumber *removed = [WQWallpaperLabManager resetCustomDescriptorsWithError:&error];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self setBusy:NO message:nil];
+                if (!removed) {
+                    wq_alert(self, @"Wallpaper Reset Failed", WQVerbatim(error.localizedDescription ?: @"Unknown error"));
+                } else {
+                    wq_alert(self, @"Wallpaper Reset", WQLocalizedFormat(@"%lu descriptors removed.",
+                                                                         (unsigned long)removed.unsignedIntegerValue));
+                    [self reloadData];
+                }
+            });
+        });
+    })];
+    [self presentViewController:confirm animated:YES completion:nil];
+}
+
+- (void)importPackage
+{
+    if (_operationInProgress) return;
+    UTType *type = [UTType typeWithFilenameExtension:@"tendies"] ?: UTTypeData;
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
+        initForOpeningContentTypes:@[type, UTTypeData] asCopy:YES];
+    picker.delegate = self;
+    picker.allowsMultipleSelection = NO;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller
+ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
+{
+    NSURL *source = urls.firstObject;
+    if (!source) return;
+    [self setBusy:YES message:WQLocalizedNullable(@"WallpaperLab operation in progress…")];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *error = nil;
+        NSString *path = [WQWallpaperLabManager importPackageAtPath:source.path error:&error];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self setBusy:NO message:nil];
+            if (!path) {
+                wq_alert(self, @"Wallpaper Import Failed", WQVerbatim(error.localizedDescription ?: @"Unknown error"));
+            } else {
+                [self reloadData];
+                wq_alert(self, @"Wallpaper Package Imported",
+                         WQLocalizedNullable(@"The archive was extracted and its descriptor tree validated."));
+            }
+        });
+    });
+}
+
+- (void)setBusy:(BOOL)busy
+{
+    [self setBusy:busy message:nil];
+}
+
+- (void)setBusy:(BOOL)busy message:(NSString *)message
+{
+    _operationInProgress = busy;
+    _operationStatus = busy ? (message ?: WQLocalizedNullable(@"WallpaperLab operation in progress…")) : nil;
+    self.navigationItem.rightBarButtonItems.firstObject.enabled = !busy;
+    self.navigationItem.rightBarButtonItems.lastObject.enabled = !busy;
+    if (busy) {
+        self.navigationItem.prompt = _operationStatus;
+    } else {
+        self.navigationItem.prompt = nil;
+        [self.tableView reloadData];
+    }
+}
+
+@end
+
 #pragma mark - WQ Prism tabs
 
 @interface WQPrismTabController : UITabBarController <UITabBarControllerDelegate>
@@ -10230,11 +11883,13 @@ static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void
     [super viewDidLoad];
     WQPrismHomeViewController *home = [WQPrismHomeViewController new];
     WQAppsViewController *apps = [WQAppsViewController new];
+    WQInstalledViewController *installed = [WQInstalledViewController new];
     WQCacheCleanerViewController *clean = [WQCacheCleanerViewController new];
     WQPrismVaultViewController *vault = [WQPrismVaultViewController new];
 
     WQNavigationController *homeNav = [[WQNavigationController alloc] initWithRootViewController:home];
     WQNavigationController *appsNav = [[WQNavigationController alloc] initWithRootViewController:apps];
+    WQNavigationController *installedNav = [[WQNavigationController alloc] initWithRootViewController:installed];
     WQNavigationController *cleanNav = [[WQNavigationController alloc] initWithRootViewController:clean];
     WQNavigationController *vaultNav = [[WQNavigationController alloc] initWithRootViewController:vault];
 
@@ -10242,12 +11897,14 @@ static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void
         image:[UIImage systemImageNamed:@"house.fill"] tag:0];
     appsNav.tabBarItem = [[UITabBarItem alloc] initWithTitle:WQLocalizedNullable(@"Apps")
         image:[UIImage systemImageNamed:@"square.grid.3x3.fill"] tag:1];
+    installedNav.tabBarItem = [[UITabBarItem alloc] initWithTitle:WQLocalizedNullable(@"Installed")
+        image:[UIImage systemImageNamed:@"shippingbox"] tag:2];
     cleanNav.tabBarItem = [[UITabBarItem alloc] initWithTitle:WQLocalizedNullable(@"Clean")
-        image:[UIImage systemImageNamed:@"sparkles"] tag:2];
+        image:[UIImage systemImageNamed:@"sparkles"] tag:3];
     vaultNav.tabBarItem = [[UITabBarItem alloc] initWithTitle:WQLocalizedNullable(@"Backups")
-        image:[UIImage systemImageNamed:@"clock.arrow.circlepath"] tag:3];
+        image:[UIImage systemImageNamed:@"clock.arrow.circlepath"] tag:4];
 
-    self.viewControllers = @[homeNav, appsNav, cleanNav, vaultNav];
+    self.viewControllers = @[homeNav, appsNav, installedNav, cleanNav, vaultNav];
     self.selectedIndex = 0;
     self.delegate = self;
     self.tabBar.tintColor = wq_theme_accent();
@@ -10300,8 +11957,8 @@ static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void
 - (void)viewDidAppear:(BOOL)animated
 {
     [super viewDidAppear:animated];
-    if (self.viewControllers.count > 2) {
-        WQNavigationController *cleanNav = self.viewControllers[2];
+    if (self.viewControllers.count > 3) {
+        WQNavigationController *cleanNav = self.viewControllers[3];
         cleanNav.tabBarItem.title = WQLocalizedNullable(@"Clean");
     }
 }

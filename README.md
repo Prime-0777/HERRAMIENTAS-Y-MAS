@@ -879,6 +879,76 @@ updater validates the IPA's embedded metadata before atomically replacing
 `source.json`; its version/build arguments must match the artifact, and an
 existing release description is preserved when no new notes are supplied.
 
+## Build and download an IPA with GitHub Actions
+
+The repository does not contain an Xcode project/workspace or signing identity.
+`build.sh` is the build system: it compiles the iOS arm64 app using the selected
+Xcode SDKs, Swift, Clang, `appintentsmetadataprocessor`, and the repository's
+sources/resources. The workflow runs `tests/run_all_tests.sh` before any app
+compilation. A failed suite blocks both build paths.
+
+Without signing secrets, the workflow runs `build.sh` in validation-only mode
+and uploads its logs and ad-hoc-signed `.app` as
+`WQ-Files-3105-Apple-Validation`; it does **not** create an IPA. To enable IPA
+packaging, add all of these repository Actions secrets:
+
+| Secret | Value |
+|---|---|
+| `IOS_CERTIFICATE_P12_BASE64` | Base64 of a password-protected `.p12` containing one valid iOS code-signing identity and its private key. |
+| `IOS_CERTIFICATE_PASSWORD` | Password used to export that `.p12`. |
+| `IOS_PROVISIONING_PROFILE_BASE64` | Base64 of the matching `.mobileprovision` profile. |
+
+The profile must be unexpired, authorize the exact bundle identifier
+`cz.kolbi.wqfiles`, include the App Group `group.cz.kolbi.wqfiles`, and contain
+the signing certificate. The workflow rejects partial secret configuration,
+multiple signing identities, mismatched profiles, missing entitlements, or
+failed code signing; those conditions never produce an IPA artifact. The
+default `entitlements.plist` is used. Do not use
+`entitlements-trollstore.plist` as a substitute for an Apple provisioning
+profile.
+
+An Ad Hoc profile must include each test device's UDID to install the IPA on
+those devices. A development profile has its own device/signing restrictions;
+an App Store profile creates a distribution-signed IPA but does not publish it
+to App Store Connect or make it directly installable. GitHub Actions only
+uploads the IPA as a downloadable workflow artifact named
+`WQ-Files-3105-IPA` (30-day retention).
+
+From Windows:
+
+1. In the team's Apple Developer account, verify or create the explicit App ID
+   `cz.kolbi.wqfiles`, enable and assign the existing App Group
+   `group.cz.kolbi.wqfiles`, then create a development, Ad Hoc, or App Store
+   provisioning profile for that App ID and the intended signing certificate.
+   Register device UDIDs if choosing Ad Hoc. The repository contains the
+   entitlement declaration, but no certificate or provisioning profile.
+2. Obtain a password-protected `.p12` that contains the matching private key
+   and signing certificate, plus the `.mobileprovision` file. A `.cer` by
+   itself is insufficient. Use the team's approved certificate/private-key
+   process; do not commit either asset.
+3. Base64-encode each file in PowerShell without printing the result to the
+   console, then paste it directly into GitHub Actions secrets:
+
+   ```powershell
+   $p12Base64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes('C:\path\signing.p12'))
+   Set-Clipboard -Value $p12Base64
+   ```
+
+   Repeat with the `.mobileprovision` file and paste it into
+   `IOS_PROVISIONING_PROFILE_BASE64`. Do not commit the files or encoded values.
+4. In the GitHub repository, open **Settings → Secrets and variables →
+   Actions → New repository secret** and create the three names above.
+5. Transfer the reviewed source changes to GitHub yourself. Actions checks out
+   the pushed commit/ref; it cannot build uncommitted Windows changes. No
+   commit or push is performed automatically by this workflow.
+6. In **Actions**, select **Build WQ Files 3105**, choose the branch, and click
+   **Run workflow** (or push to `main`). After a successful run, open the run
+   and download `WQ-Files-3105-IPA` from **Artifacts**. Without all three
+   secrets, only the validation artifact is available.
+
+The workflow does not upload to App Store Connect, create a GitHub Release, or
+claim device validation. The app still needs testing on an authorized device.
+
 ## Regression tests
 
 Run `./tests/run_all_tests.sh` on macOS with Xcode and Python 3. It runs

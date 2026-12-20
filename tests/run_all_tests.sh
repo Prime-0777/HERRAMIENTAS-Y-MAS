@@ -118,6 +118,52 @@ compile_run WQInspectorTests -DWQ_INSPECTOR_TESTING WQLocalization.m WQArchive.m
 compile_run WQCrashTests WQCrash.m tests/WQCrashTests.m
 compile_run WQLaunchServicesTests -DWQ_LS_TESTING WQLaunchServices.m WQLocalization.m tests/WQLaunchServicesTests.m
 
+printf '\n== WQPatchTests (runtime filesystem and package tests) ==\n'
+xcrun --sdk macosx swiftc -swift-version 5 -warnings-as-errors \
+    WQPatch.swift tests/WQPatchTests.swift -framework CryptoKit -framework Security \
+    -o "$OUT/WQPatchTests" > "$OUT/WQPatchTests-build.log" 2>&1 || {
+        cat "$OUT/WQPatchTests-build.log" >&2
+        exit 1
+    }
+patch_status=0
+run_bounded "$TEST_TIMEOUT" "$OUT/WQPatchTests" > "$OUT/WQPatchTests-run.log" 2>&1 || patch_status=$?
+if [[ $patch_status -ne 0 ]]; then
+    cat "$OUT/WQPatchTests-run.log" >&2
+    if [[ "$WQ_RUN_TIMED_OUT" == 1 ]]; then
+        echo "TIMEOUT: WQPatchTests exceeded ${TEST_TIMEOUT}s" >&2
+    else
+        echo "FAIL: WQPatchTests exited with status $patch_status" >&2
+    fi
+    exit 1
+fi
+tail -5 "$OUT/WQPatchTests-run.log"
+
+printf '\n== WallpaperLabTests (runtime archive/install/restore tests) ==\n'
+xcrun --sdk macosx clang -Wall -Wextra -Werror -c exploit/wallpaper_zip.c \
+    -o "$OUT/wallpaper_zip.o" > "$OUT/wallpaper_zip-build.log" 2>&1 || {
+    cat "$OUT/wallpaper_zip-build.log" >&2
+    exit 1
+}
+xcrun --sdk macosx swiftc -swift-version 5 -warnings-as-errors \
+    WallpaperLabModels.swift SecureZIPArchive.swift WallpaperInstaller.swift \
+    tests/WallpaperLabTests.swift "$OUT/wallpaper_zip.o" -lz \
+    -o "$OUT/WallpaperLabTests" > "$OUT/WallpaperLabTests-build.log" 2>&1 || {
+    cat "$OUT/WallpaperLabTests-build.log" >&2
+    exit 1
+}
+wallpaper_status=0
+run_bounded "$TEST_TIMEOUT" "$OUT/WallpaperLabTests" > "$OUT/WallpaperLabTests-run.log" 2>&1 || wallpaper_status=$?
+if [[ $wallpaper_status -ne 0 ]]; then
+    cat "$OUT/WallpaperLabTests-run.log" >&2
+    if [[ "$WQ_RUN_TIMED_OUT" == 1 ]]; then
+        echo "TIMEOUT: WallpaperLabTests exceeded ${TEST_TIMEOUT}s" >&2
+    else
+        echo "FAIL: WallpaperLabTests exited with status $wallpaper_status" >&2
+    fi
+    exit 1
+fi
+tail -5 "$OUT/WallpaperLabTests-run.log"
+
 printf '\n== WQLocalizationTests (runtime, all languages) ==\n'
 localization_status=0
 run_bounded "$TEST_TIMEOUT" bash tests/run_localization_tests.sh > "$OUT/localization-runtime.log" 2>&1 || localization_status=$?
@@ -177,14 +223,16 @@ JSON
         -emit-objc-header-path "$SWIFT_HEADER" \
         -emit-const-values-path "$OUT/WQShortcutsIntents.swiftconstvalues" \
         -Xfrontend -const-gather-protocols-file -Xfrontend "$OUT/appintents-protocols.json" \
-        -c WQShortcuts.swift WQPatch.swift -o "$SWIFT_OBJECT" > "$OUT/ios-swift.log" 2>&1 || {
+        -c WQShortcuts.swift WQPatch.swift WallpaperLabModels.swift SecureZIPArchive.swift \
+        WallpaperLabService.swift WallpaperInstaller.swift WQWallpaperLabManager.swift \
+        -o "$SWIFT_OBJECT" > "$OUT/ios-swift.log" 2>&1 || {
         cat "$OUT/ios-swift.log" >&2
         exit 1
     }
         [[ -f "$OUT/WQFiles.swiftmodule" ]] || { echo "swiftc wrote no WQFiles module" >&2; exit 1; }
     [[ -f "$SWIFT_HEADER" ]] || { echo "swiftc wrote no Objective-C bridge header" >&2; exit 1; }
     [[ -f "$SWIFT_OBJECT" ]] || { echo "swiftc wrote no Swift object" >&2; exit 1; }
-    SOURCES=(WQCore.m WQAccess.m WQScanTask.m WQLocalization.m WQLaunchServices.m WQUI.m WQSharing.m WQApps.m WQCache.m WQPlistEditor.m WQHexViewer.m WQSQLiteViewer.m WQSQLiteSave.m WQHealth.m WQTrash.m WQArchive.m WQSyntax.m WQMediaStream.m WQWebServer.m WQTheme.m WQInspector.m WQShortcuts.m WQCrash.m WQHotdog.m main.m)
+    SOURCES=(WQCore.m WQAccess.m WQScanTask.m WQLocalization.m WQLaunchServices.m WQUI.m WQSharing.m WQApps.m WQCache.m WQPlistEditor.m WQHexViewer.m WQSQLiteViewer.m WQSQLiteSave.m WQHealth.m WQTrash.m WQArchive.m WQSyntax.m WQMediaStream.m WQWebServer.m WQTheme.m WQInspector.m WQShortcuts.m WQCrash.m WQHotdog.m exploit/wallpaper_zip.c main.m)
     FLAGS=(-fobjc-arc -fmodules "-fmodules-cache-path=$OUT/modules-ios" -arch arm64 "-miphoneos-version-min=$MIN_OS" -isysroot "$IOS_SDK" -Wall -Wextra -Werror -O2 -include "$SWIFT_HEADER")
     xcrun --sdk iphoneos clang -fsyntax-only "${FLAGS[@]}" "${SOURCES[@]}" > "$OUT/ios-syntax.log" 2>&1 || {
         cat "$OUT/ios-syntax.log" >&2

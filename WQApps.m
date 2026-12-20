@@ -2164,6 +2164,8 @@ static void WQAppScanWatch(WQScanCancellation *cancellation, NSUInteger lastSeri
                                                                                  bundleID:app.bundleID
                                                                             selectedPaths:parts
                                                                                    name:patchName
+                                                                                 author:@""
+                                                                               isPrivate:NO
                                                                                 password:patchPassword
                                                                                   error:&error];
                         if (packagePath.length) wq_alert(weakSelf, @"Patch Created", WQVerbatim(packagePath));
@@ -2421,6 +2423,8 @@ static void WQAppScanWatch(WQScanCancellation *cancellation, NSUInteger lastSeri
                                                                      bundleID:app.bundleID
                                                                 selectedPaths:parts
                                                                        name:patchName
+                                                                     author:@""
+                                                                   isPrivate:NO
                                                                     password:patchPassword
                                                                       error:&error];
             if (packagePath.length) [self finish:@"Patch Created" message:packagePath dataChanged:NO];

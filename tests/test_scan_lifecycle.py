@@ -5,6 +5,7 @@ The production method bodies are compiled unchanged against Foundation doubles.
 """
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -21,6 +22,7 @@ def disappearance(source, controller):
     return "- (void)viewWillDisappear:(BOOL)animated" + method.split("\n}", 1)[0] + "\n}"
 
 
+@unittest.skipUnless(sys.platform == "darwin", "Apple Foundation/lifecycle fixtures require macOS")
 class ScanLifecycleTests(unittest.TestCase):
     def test_navigation_does_not_cancel_scans(self):
         harness = r'''

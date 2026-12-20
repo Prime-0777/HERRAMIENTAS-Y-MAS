@@ -149,15 +149,19 @@ def _write_source_atomically(source_path: os.PathLike[str] | str, source: Dict[s
             source_file.flush()
             os.fsync(source_file.fileno())
 
-        # Opening the directory before replacement makes the replacement and
-        # directory durability step part of one controlled operation.
-        directory_fd = os.open(directory, os.O_RDONLY)
+        # Directory fsync is POSIX-specific. Windows cannot open a directory
+        # as a file descriptor for fsync, so it only needs the file replacement.
+        directory_fd = None
+        if os.name == "posix":
+            directory_fd = os.open(directory, os.O_RDONLY)
         try:
             os.replace(temporary, path)
             temporary = ""
-            os.fsync(directory_fd)
+            if directory_fd is not None:
+                os.fsync(directory_fd)
         finally:
-            os.close(directory_fd)
+            if directory_fd is not None:
+                os.close(directory_fd)
     except Exception:
         if fd >= 0:
             os.close(fd)

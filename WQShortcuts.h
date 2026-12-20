@@ -9,12 +9,13 @@
 //  Settings → Allow Shortcuts to Read Files, changing files Allow Shortcuts
 //  to Change Files; both are off until the user turns them on.
 //
-//  Foundation types only: this header is the Swift bridging header.
+// Shared Swift bridge for Foundation, file-access and Launch Services APIs.
 //
 //  GPL-3.0-or-later.
 //
 
 #import <Foundation/Foundation.h>
+#import "WQAccess.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
