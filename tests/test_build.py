@@ -460,7 +460,14 @@ class DeclaredTypeTests(unittest.TestCase):
         self.assertIn("testDirectoryMkdirInterruptionPreservesUnownedDirectory()", runtime_tests)
         self.assertIn("testJournalKeyLossRequiresRecoveryWithoutMutation()", runtime_tests)
         self.assertIn("testJournalSizeAndStructureLimits()", runtime_tests)
-        self.assertIn("renameatx_np(parentFD, leafName, parentFD, quarantine, RENAME_EXCL)", patch)
+        self.assertIn(
+            "renameatx_np(parentFD, leafName, parentFD, quarantine, UInt32(RENAME_EXCL))",
+            patch,
+        )
+        self.assertIn(
+            "renameatx_np(parentFD, quarantine, parentFD, original, UInt32(RENAME_EXCL))",
+            patch,
+        )
         self.assertIn("quarantineName(for: entry.identity)", patch)
         self.assertIn("swiftc -D WQPATCH_TESTING -swift-version 5 -warnings-as-errors", runner)
 

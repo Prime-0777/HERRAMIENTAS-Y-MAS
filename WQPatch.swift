@@ -4202,7 +4202,7 @@ private enum SecurePatchFileSystem {
             try beforeRemove?(removedIndex)
             let quarantined = leaf.withCString { leafName in
                 quarantineName.withCString { quarantine in
-                    renameatx_np(parentFD, leafName, parentFD, quarantine, RENAME_EXCL)
+                    renameatx_np(parentFD, leafName, parentFD, quarantine, UInt32(RENAME_EXCL))
                 }
             }
             guard quarantined == 0 else {
@@ -4342,7 +4342,7 @@ private enum SecurePatchFileSystem {
     ) -> Bool {
         quarantineName.withCString { quarantine in
             originalName.withCString { original in
-                renameatx_np(parentFD, quarantine, parentFD, original, RENAME_EXCL) == 0
+                renameatx_np(parentFD, quarantine, parentFD, original, UInt32(RENAME_EXCL)) == 0
             }
         }
     }
