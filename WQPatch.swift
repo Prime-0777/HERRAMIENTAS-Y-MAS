@@ -380,9 +380,9 @@ public final class WQPatchManager: NSObject {
             let packageData = try WQPatchCodec.encode(project: project, password: password.isEmpty ? nil : password)
             try packageData.write(to: packageURL, options: .atomic)
             return packageURL.path
-        } catch {
+        } catch let caughtError {
             error?.pointee = NSError(domain: "WQPatch", code: 1,
-                                     userInfo: [NSLocalizedDescriptionKey: error.localizedDescription])
+                                     userInfo: [NSLocalizedDescriptionKey: caughtError.localizedDescription])
             return nil
         }
     }
@@ -427,9 +427,9 @@ public final class WQPatchManager: NSObject {
             }
             try (record as NSArray).write(to: backupRoot.appendingPathComponent("manifest.plist"), atomically: true)
             return true
-        } catch {
+        } catch let caughtError {
             error?.pointee = NSError(domain: "WQPatch", code: 2,
-                                     userInfo: [NSLocalizedDescriptionKey: error.localizedDescription])
+                                     userInfo: [NSLocalizedDescriptionKey: caughtError.localizedDescription])
             return false
         }
     }
@@ -468,9 +468,9 @@ public final class WQPatchManager: NSObject {
             }
             try fm.removeItem(at: backupRoot)
             return true
-        } catch {
+        } catch let caughtError {
             error?.pointee = NSError(domain: "WQPatch", code: 3,
-                                     userInfo: [NSLocalizedDescriptionKey: error.localizedDescription])
+                                     userInfo: [NSLocalizedDescriptionKey: caughtError.localizedDescription])
             return false
         }
     }
