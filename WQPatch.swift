@@ -1073,6 +1073,45 @@ enum WQPatchInstallationState: String {
 enum WQPatchTransaction {
     private struct DirectoryRemovalFailure: Error {}
 
+    private static func restoreTrace(_ message: String) {
+        FileHandle.standardError.write(Data("RESTORE TRACE: \(message)\n".utf8))
+    }
+
+    private static func restoreTraceStep<T>(
+        _ name: String,
+        enabled: Bool = true,
+        operation: () throws -> T
+    ) throws -> T {
+        guard enabled else { return try operation() }
+        restoreTrace("STEP START: \(name)")
+        do {
+            let result = try operation()
+            restoreTrace("STEP PASS: \(name)")
+            return result
+        } catch {
+            restoreTrace("STEP FAIL: \(name): \(String(reflecting: error))")
+            throw error
+        }
+    }
+
+    private static func identityDescription(_ identity: WQPatchDirectoryIdentity?) -> String {
+        guard let identity else { return "nil" }
+        return "\(identity.device):\(identity.inode)"
+    }
+
+    private static func traceFilesystemIdentity(at url: URL, label: String) {
+        var info = stat()
+        let result = url.path.withCString { lstat($0, &info) }
+        guard result == 0 else {
+            restoreTrace("FILESYSTEM IDENTITY: \(label) path=\(url.path) unavailable errno=\(errno)")
+            return
+        }
+        restoreTrace(
+            "FILESYSTEM IDENTITY: \(label) path=\(url.path) " +
+                "device=\(info.st_dev) inode=\(info.st_ino) mode=\(info.st_mode) size=\(info.st_size)"
+        )
+    }
+
     private enum Status: String, Codable {
         case prepared
         case applying
@@ -1578,18 +1617,27 @@ enum WQPatchTransaction {
         afterDirectoryRemoval: ((Int) throws -> Void)? = nil,
         fileManager: FileManager = .default
     ) throws {
-        let bundleIDs = try SecurePatchFileSystem.withTransactionLock(at: backupRoot) {
-            guard let journal = try activeJournal(
-                projectID: projectID,
-                sourceRuleID: sourceRuleID,
-                backupRoot: backupRoot,
-                fileManager: fileManager
-            ) else {
-                throw WQPatchError.restoreFailed
+        let bundleIDs = try restoreTraceStep("resolve bundle ID for single-root Restore") {
+            try SecurePatchFileSystem.withTransactionLock(at: backupRoot) {
+                guard let journal = try restoreTraceStep("load active journal for bundle resolution") {
+                    try activeJournal(
+                        projectID: projectID,
+                        sourceRuleID: sourceRuleID,
+                        backupRoot: backupRoot,
+                        fileManager: fileManager,
+                        restoreDiagnostics: true
+                    )
+                } else {
+                    restoreTrace("CONDITION FAIL: no active journal for project \(projectID)")
+                    throw WQPatchError.restoreFailed
+                }
+                return try restoreTraceStep("derive journal bundle identifiers") {
+                    try journalBundleIdentifiers(journal)
+                }
             }
-            return try journalBundleIdentifiers(journal)
         }
         guard bundleIDs.count == 1, let bundleID = bundleIDs.first else {
+            restoreTrace("CONDITION FAIL: single-root Restore has bundleIDs=\(bundleIDs)")
             throw WQPatchError.multipleBundlesUnsupported
         }
         try restore(
@@ -1619,22 +1667,25 @@ enum WQPatchTransaction {
         fileManager: FileManager = .default
     ) throws {
         do {
-            try SecurePatchFileSystem.withTransactionLock(at: backupRoot) {
-                try restoreLocked(
-                    projectID: projectID,
-                    sourceRuleID: sourceRuleID,
-                    transactionID: transactionID,
-                    containerRoots: containerRoots,
-                    backupRoot: backupRoot,
-                    beforeWrite: beforeWrite,
-                    beforeDirectoryRemoval: beforeDirectoryRemoval,
-                    afterDirectoryQuarantine: afterDirectoryQuarantine,
-                    afterDirectoryRemoval: afterDirectoryRemoval,
-                    fileManager: fileManager
-                )
+            try restoreTraceStep("lock backup root and run restoreLocked") {
+                try SecurePatchFileSystem.withTransactionLock(at: backupRoot) {
+                    try restoreLocked(
+                        projectID: projectID,
+                        sourceRuleID: sourceRuleID,
+                        transactionID: transactionID,
+                        containerRoots: containerRoots,
+                        backupRoot: backupRoot,
+                        beforeWrite: beforeWrite,
+                        beforeDirectoryRemoval: beforeDirectoryRemoval,
+                        afterDirectoryQuarantine: afterDirectoryQuarantine,
+                        afterDirectoryRemoval: afterDirectoryRemoval,
+                        fileManager: fileManager
+                    )
+                }
             }
         } catch {
             let operationError = error
+            restoreTrace("RESTORE BODY ERROR: \(String(reflecting: operationError))")
             if let patchError = operationError as? WQPatchError {
                 switch patchError {
                 case .journalKeyMissing, .journalKeyAccessDenied, .journalKeychainFailure,
@@ -1645,16 +1696,20 @@ enum WQPatchTransaction {
                 }
             }
             do {
-                try SecurePatchFileSystem.withTransactionLock(at: backupRoot) {
-                    try recordRestoreAttempt(
-                        projectID: projectID,
-                        sourceRuleID: sourceRuleID,
-                        backupRoot: backupRoot,
-                        result: "failed",
-                        fileManager: fileManager
-                    )
+                try restoreTraceStep("persist failed Restore attempt") {
+                    try SecurePatchFileSystem.withTransactionLock(at: backupRoot) {
+                        try recordRestoreAttempt(
+                            projectID: projectID,
+                            sourceRuleID: sourceRuleID,
+                            backupRoot: backupRoot,
+                            result: "failed",
+                            fileManager: fileManager,
+                            restoreDiagnostics: true
+                        )
+                    }
                 }
             } catch {
+                restoreTrace("CONDITION FAIL: recording failed Restore attempt failed: \(String(reflecting: error))")
                 throw WQPatchError.recoveryRequired
             }
             throw operationError
@@ -1673,60 +1728,135 @@ enum WQPatchTransaction {
         afterDirectoryRemoval: ((Int) throws -> Void)?,
         fileManager: FileManager
     ) throws {
-        guard var journal = try activeJournal(
-            projectID: projectID,
-            sourceRuleID: sourceRuleID,
-            backupRoot: backupRoot,
-            fileManager: fileManager
-        ) else {
+        guard var journal = try restoreTraceStep("validate and load active journal") {
+            try activeJournal(
+                projectID: projectID,
+                sourceRuleID: sourceRuleID,
+                backupRoot: backupRoot,
+                fileManager: fileManager,
+                restoreDiagnostics: true
+            )
+        } else {
+            restoreTrace("CONDITION FAIL: active journal not found")
             throw WQPatchError.restoreFailed
         }
+        let recordSummary = journal.records.map { record in
+            let originalMode = record.originalMode.map { String($0) } ?? "nil"
+            return "\(record.relativePath):original=\(record.originalExisted):replacementMode=\(record.replacementMode):originalMode=\(originalMode)"
+        }
+        let directoryPlanSummary = (journal.directoryPlan ?? []).map { entry in
+            "\(entry.bundleID):\(entry.relativePath)=\(identityDescription(entry.preexistingIdentity))"
+        }
+        let ownedDirectorySummary = (journal.createdDirectoryIdentities ?? []).map { entry in
+            "\(entry.bundleID):\(entry.relativePath)=\(identityDescription(entry.identity))"
+        }
+        let pendingTargetSummary = journal.pendingDirectoryTarget.map {
+            "\($0.bundleID):\($0.relativePath)"
+        } ?? "nil"
+        restoreTrace(
+            "JOURNAL: schema=\(journal.schemaVersion) status=\(journal.status) " +
+                "project=\(journal.projectID) transaction=\(journal.transactionID) " +
+                "tagBytes=\(journal.integrityTag?.count ?? 0) " +
+                "pending=\(pendingTargetSummary) records=\(recordSummary) " +
+                "directoryPlan=\(directoryPlanSummary) ownedDirectories=\(ownedDirectorySummary)"
+        )
         if let transactionID, journal.transactionID != transactionID {
+            restoreTrace(
+                "CONDITION FAIL: requested transaction \(transactionID), journal has \(journal.transactionID)"
+            )
             throw WQPatchError.restoreFailed
         }
-        let roots = try rootsForJournal(journal, suppliedRoots: suppliedRoots)
+        let roots = try restoreTraceStep("validate container roots and fingerprints") {
+            try rootsForJournal(journal, suppliedRoots: suppliedRoots, restoreDiagnostics: true)
+        }
+        restoreTrace("ROOTS: \(roots.map { "\($0.key)=\($0.value.path)" })")
         let transactionDirectory = journalURL(for: journal, backupRoot: backupRoot)
         if journal.schemaVersion < schemaVersion {
-            let legacyCreatedDirectoryTargets = try directoryTargets(in: journal)
+            let legacyCreatedDirectoryTargets = try restoreTraceStep("validate legacy directory ownership") {
+                try directoryTargets(in: journal)
+            }
             guard legacyCreatedDirectoryTargets.isEmpty else {
+                restoreTrace(
+                    "CONDITION FAIL: legacy journal has created directory targets \(legacyCreatedDirectoryTargets)"
+                )
                 throw WQPatchError.recoveryRequired
             }
         }
 
         if journal.status == .restoring {
-            try recoverInterruptedRestore(
-                journal: &journal,
-                transactionDirectory: transactionDirectory,
-                roots: roots
-            )
+            try restoreTraceStep("recover interrupted Restore") {
+                try recoverInterruptedRestore(
+                    journal: &journal,
+                    transactionDirectory: transactionDirectory,
+                    roots: roots
+                )
+            }
         }
         if journal.status == .prepared || journal.status == .applying {
-            try rollbackApply(
-                journal: &journal,
-                transactionDirectory: transactionDirectory,
-                roots: roots,
-                fileManager: fileManager
-            )
+            try restoreTraceStep("rollback incomplete Apply") {
+                try rollbackApply(
+                    journal: &journal,
+                    transactionDirectory: transactionDirectory,
+                    roots: roots,
+                    fileManager: fileManager
+                )
+            }
             journal.status = .rolledBack
-            try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
+            try restoreTraceStep("persist rolled-back journal") {
+                try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
+            }
             return
         }
-        guard journal.status == .applied else { throw WQPatchError.restoreFailed }
+        guard journal.status == .applied else {
+            restoreTrace("CONDITION FAIL: Restore requires status=applied, found \(journal.status)")
+            throw WQPatchError.restoreFailed
+        }
 
         for record in journal.records {
-            let root = try root(for: record, journal: journal, roots: roots)
-            guard let current = try SecurePatchFileSystem.readFile(
-                relativePath: record.relativePath,
-                root: root,
-                allowMissing: false
-            ), WQPatchCodec.digest(current.data) == record.replacementDigest,
-               current.mode == record.replacementMode else {
+            let recordLabel = "\(record.bundleID ?? journal.bundleID):\(record.relativePath)"
+            let root = try restoreTraceStep("resolve target root \(recordLabel)") {
+                try root(for: record, journal: journal, roots: roots)
+            }
+            traceFilesystemIdentity(
+                at: root.appendingPathComponent(record.relativePath),
+                label: "target before Restore validation \(recordLabel)"
+            )
+            let current = try restoreTraceStep("read current target \(recordLabel)") {
+                try SecurePatchFileSystem.readFile(
+                    relativePath: record.relativePath,
+                    root: root,
+                    allowMissing: false
+                )
+            }
+            let replacementMatches = current.map {
+                WQPatchCodec.digest($0.data) == record.replacementDigest
+                    && $0.mode == record.replacementMode
+            } ?? false
+            restoreTrace(
+                "TARGET STATE: \(recordLabel) present=\(current != nil) bytes=\(current?.data.count ?? 0) " +
+                    "mode=\(current.map { String($0.mode) } ?? "nil") " +
+                    "replacementDigestMatches=\(current.map { WQPatchCodec.digest($0.data) == record.replacementDigest } ?? false) " +
+                    "replacementModeMatches=\(current.map { $0.mode == record.replacementMode } ?? false)"
+            )
+            guard replacementMatches else {
+                restoreTrace("CONDITION FAIL: current target does not match applied replacement \(recordLabel)")
                 throw WQPatchError.targetModified
             }
             if record.originalExisted {
                 guard let name = record.originalBackup,
-                      let expected = record.originalDigest,
-                      WQPatchCodec.digest(try readSupportFile(name: name, directory: transactionDirectory)) == expected else {
+                      let expected = record.originalDigest else {
+                    restoreTrace("CONDITION FAIL: original target lacks backup name or digest \(recordLabel)")
+                    throw WQPatchError.restoreFailed
+                }
+                let original = try restoreTraceStep("read original backup \(name)") {
+                    try readSupportFile(name: name, directory: transactionDirectory)
+                }
+                let originalDigestMatches = WQPatchCodec.digest(original) == expected
+                restoreTrace(
+                    "ORIGINAL BACKUP: \(recordLabel) bytes=\(original.count) digestMatches=\(originalDigestMatches)"
+                )
+                guard originalDigestMatches else {
+                    restoreTrace("CONDITION FAIL: original backup digest mismatch \(recordLabel)")
                     throw WQPatchError.restoreFailed
                 }
             }
@@ -1736,86 +1866,144 @@ enum WQPatchTransaction {
             "recovery-\(UUID().uuidString)",
             isDirectory: true
         )
-        try fileManager.createDirectory(at: recoveryDirectory, withIntermediateDirectories: false)
-        try SecurePatchFileSystem.validateDirectory(recoveryDirectory)
+        try restoreTraceStep("create recovery directory") {
+            try fileManager.createDirectory(at: recoveryDirectory, withIntermediateDirectories: false)
+        }
+        try restoreTraceStep("validate recovery directory") {
+            try SecurePatchFileSystem.validateDirectory(recoveryDirectory)
+        }
         for (index, record) in journal.records.enumerated() {
-            let root = try root(for: record, journal: journal, roots: roots)
-            let current = try SecurePatchFileSystem.readFile(relativePath: record.relativePath, root: root, allowMissing: false)
-            guard let current else { throw WQPatchError.restoreFailed }
+            let recordLabel = "\(record.bundleID ?? journal.bundleID):\(record.relativePath)"
+            let root = try restoreTraceStep("resolve recovery snapshot root \(recordLabel)") {
+                try root(for: record, journal: journal, roots: roots)
+            }
+            guard let current = try restoreTraceStep("read recovery snapshot target \(recordLabel)") {
+                try SecurePatchFileSystem.readFile(
+                    relativePath: record.relativePath,
+                    root: root,
+                    allowMissing: false
+                )
+            } else {
+                restoreTrace("CONDITION FAIL: target missing while snapshotting for recovery \(recordLabel)")
+                throw WQPatchError.restoreFailed
+            }
             let recoveryName = "current-\(index).bin"
-            try writeSupportFile(current.data, name: recoveryName, directory: recoveryDirectory, mode: current.mode)
+            try restoreTraceStep("save recovery snapshot \(recoveryName)") {
+                try writeSupportFile(current.data, name: recoveryName, directory: recoveryDirectory, mode: current.mode)
+            }
             journal.records[index].recoveryFile = recoveryName
             journal.records[index].recoveryMode = current.mode
         }
         journal.status = .restoring
         journal.recoveryDirectoryName = recoveryDirectory.lastPathComponent
-        try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
+        try restoreTraceStep("persist restoring journal") {
+            try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
+        }
 
         do {
             for (index, record) in journal.records.enumerated().reversed() {
-                try beforeWrite?(index)
-                let root = try root(for: record, journal: journal, roots: roots)
+                try restoreTraceStep("before-write hook record \(index)") {
+                    try beforeWrite?(index)
+                }
+                let recordLabel = "\(record.bundleID ?? journal.bundleID):\(record.relativePath)"
+                let root = try restoreTraceStep("resolve write root \(recordLabel)") {
+                    try root(for: record, journal: journal, roots: roots)
+                }
                 if record.originalExisted {
-                    guard let backupName = record.originalBackup else { throw WQPatchError.restoreFailed }
-                    let original = try readSupportFile(name: backupName, directory: transactionDirectory)
-                    try SecurePatchFileSystem.atomicReplace(
-                        original,
-                        relativePath: record.relativePath,
-                        root: root,
-                        expectedCurrentDigest: record.replacementDigest,
-                        expectedAbsent: false,
-                        expectedCurrentMode: record.replacementMode,
-                        mode: record.originalMode ?? 0o600
-                    )
-                    guard try SecurePatchFileSystem.digestFile(relativePath: record.relativePath, root: root)
-                        == record.originalDigest else {
+                    guard let backupName = record.originalBackup else {
+                        restoreTrace("CONDITION FAIL: original backup name missing for \(recordLabel)")
                         throw WQPatchError.restoreFailed
                     }
-                    guard let originalMode = record.originalMode,
-                          let restored = try SecurePatchFileSystem.readFile(
+                    let original = try restoreTraceStep("read restore payload \(backupName)") {
+                        try readSupportFile(name: backupName, directory: transactionDirectory)
+                    }
+                    try restoreTraceStep("atomically restore original file \(recordLabel)") {
+                        try SecurePatchFileSystem.atomicReplace(
+                            original,
+                            relativePath: record.relativePath,
+                            root: root,
+                            expectedCurrentDigest: record.replacementDigest,
+                            expectedAbsent: false,
+                            expectedCurrentMode: record.replacementMode,
+                            mode: record.originalMode ?? 0o600
+                        )
+                    }
+                    let restoredDigest = try restoreTraceStep("verify restored file digest \(recordLabel)") {
+                        try SecurePatchFileSystem.digestFile(relativePath: record.relativePath, root: root)
+                    }
+                    let restored = try restoreTraceStep("read restored file mode \(recordLabel)") {
+                        try SecurePatchFileSystem.readFile(
                             relativePath: record.relativePath,
                             root: root,
                             allowMissing: false
-                          ),
-                          restored.mode == originalMode else {
+                        )
+                    }
+                    let restoredDigestMatches = restoredDigest == record.originalDigest
+                    let restoredModeMatches = record.originalMode.map { $0 == restored?.mode } ?? false
+                    restoreTrace(
+                        "RESTORED FILE STATE: \(recordLabel) digestMatches=\(restoredDigestMatches) " +
+                            "mode=\(restored.map { String($0.mode) } ?? "nil") " +
+                            "expectedMode=\(record.originalMode.map { String($0) } ?? "nil")"
+                    )
+                    guard restoredDigestMatches else {
+                        restoreTrace("CONDITION FAIL: restored file digest mismatch \(recordLabel)")
+                        throw WQPatchError.restoreFailed
+                    }
+                    guard record.originalMode != nil, restoredModeMatches else {
+                        restoreTrace("CONDITION FAIL: restored file mode mismatch \(recordLabel)")
                         throw WQPatchError.restoreFailed
                     }
                 } else {
-                    try SecurePatchFileSystem.removeFile(
-                        relativePath: record.relativePath,
-                        root: root,
-                        expectedDigest: record.replacementDigest,
-                        expectedMode: record.replacementMode
-                    )
+                    try restoreTraceStep("remove newly created target \(recordLabel)") {
+                        try SecurePatchFileSystem.removeFile(
+                            relativePath: record.relativePath,
+                            root: root,
+                            expectedDigest: record.replacementDigest,
+                            expectedMode: record.replacementMode
+                        )
+                    }
                 }
             }
             do {
-                try removeCreatedDirectories(
-                    journal,
-                    roots: roots,
-                    beforeRemove: beforeDirectoryRemoval,
-                    afterQuarantine: afterDirectoryQuarantine,
-                    afterRemove: afterDirectoryRemoval
+                try restoreTraceStep("validate directory plan and remove owned directories") {
+                    try removeCreatedDirectories(
+                        journal,
+                        roots: roots,
+                        beforeRemove: beforeDirectoryRemoval,
+                        afterQuarantine: afterDirectoryQuarantine,
+                        afterRemove: afterDirectoryRemoval
+                    )
+                }
+            } catch let directoryError {
+                restoreTrace(
+                    "DIRECTORY REMOVAL ERROR BEFORE WRAPPING: \(String(reflecting: directoryError))"
                 )
-            } catch {
                 throw DirectoryRemovalFailure()
             }
             journal.status = .restored
             journal.restoreAttempts = (journal.restoreAttempts ?? []) + [
                 RestoreAttempt(attemptedAt: Date(), result: "restored")
             ]
-            try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
+            try restoreTraceStep("persist restored journal") {
+                try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
+            }
             try? fileManager.removeItem(at: recoveryDirectory)
         } catch {
             let operationError = error
+            restoreTrace("RESTORE ROLLBACK REQUIRED AFTER: \(String(reflecting: operationError))")
             do {
-                try rollbackRestore(
-                    journal: journal,
-                    transactionDirectory: transactionDirectory,
-                    roots: roots
-                )
+                try restoreTraceStep("rollback partial Restore") {
+                    try rollbackRestore(
+                        journal: journal,
+                        transactionDirectory: transactionDirectory,
+                        roots: roots
+                    )
+                }
                 if operationError is DirectoryRemovalFailure {
-                    try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
+                    restoreTrace("CONDITION: directory removal failed; retain restoring journal for recovery")
+                    try restoreTraceStep("persist journal after directory-removal failure") {
+                        try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
+                    }
                     throw WQPatchError.recoveryRequired
                 }
                 journal.status = .applied
@@ -1824,9 +2012,12 @@ enum WQPatchTransaction {
                     journal.records[index].recoveryFile = nil
                     journal.records[index].recoveryMode = nil
                 }
-                try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
+                try restoreTraceStep("persist journal after Restore rollback") {
+                    try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
+                }
                 try? fileManager.removeItem(at: recoveryDirectory)
             } catch {
+                restoreTrace("CONDITION FAIL: rollback/recovery persistence failed: \(String(reflecting: error))")
                 throw WQPatchError.recoveryRequired
             }
             throw operationError
@@ -1838,13 +2029,15 @@ enum WQPatchTransaction {
         sourceRuleID: UUID?,
         backupRoot: URL,
         result: String,
-        fileManager: FileManager
+        fileManager: FileManager,
+        restoreDiagnostics: Bool = false
     ) throws {
         guard var journal = try activeJournal(
             projectID: projectID,
             sourceRuleID: sourceRuleID,
             backupRoot: backupRoot,
-            fileManager: fileManager
+            fileManager: fileManager,
+            restoreDiagnostics: restoreDiagnostics
         ) else { return }
         guard journal.schemaVersion == schemaVersion, journal.integrityTag != nil else {
             return
@@ -1852,7 +2045,9 @@ enum WQPatchTransaction {
         journal.restoreAttempts = (journal.restoreAttempts ?? []) + [
             RestoreAttempt(attemptedAt: Date(), result: result)
         ]
-        try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
+        try restoreTraceStep("write failed Restore attempt journal", enabled: restoreDiagnostics) {
+            try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
+        }
     }
 
     static func backupInventory(
@@ -2579,62 +2774,146 @@ enum WQPatchTransaction {
         sourceRuleID: UUID?,
         includeRuleScopedTransactions: Bool = false,
         backupRoot: URL,
-        fileManager: FileManager
+        fileManager: FileManager,
+        restoreDiagnostics: Bool = false
     ) throws -> WQPatchTransactionReceipt? {
-        try SecurePatchFileSystem.validateDirectory(backupRoot)
+        try restoreTraceStep("validate backup root \(backupRoot.path)", enabled: restoreDiagnostics) {
+            try SecurePatchFileSystem.validateDirectory(backupRoot)
+        }
         let projectURL = backupRoot.appendingPathComponent(projectID.uuidString, isDirectory: true)
         guard fileManager.fileExists(atPath: projectURL.path) else { return nil }
-        let projectValues = try projectURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-        guard projectValues.isSymbolicLink != true else { throw WQPatchError.recoveryRequired }
+        let projectValues = try restoreTraceStep("inspect project transaction directory", enabled: restoreDiagnostics) {
+            try projectURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        }
+        guard projectValues.isSymbolicLink != true else {
+            if restoreDiagnostics {
+                restoreTrace("CONDITION FAIL: project transaction path is a symbolic link \(projectURL.path)")
+            }
+            throw WQPatchError.recoveryRequired
+        }
         guard projectValues.isDirectory == true else { return nil }
 
-        let transactionDirectories = try fileManager.contentsOfDirectory(
-            at: projectURL,
-            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-            options: []
-        )
+        let transactionDirectories = try restoreTraceStep("list transaction directories", enabled: restoreDiagnostics) {
+            try fileManager.contentsOfDirectory(
+                at: projectURL,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: []
+            )
+        }
+        if restoreDiagnostics {
+            restoreTrace("TRANSACTION DIRECTORY COUNT: \(transactionDirectories.count)")
+        }
         var active: [(Journal, URL)] = []
         for directory in transactionDirectories {
-            let values = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            let values = try restoreTraceStep(
+                "inspect transaction directory \(directory.lastPathComponent)",
+                enabled: restoreDiagnostics
+            ) {
+                try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            }
             guard values.isDirectory == true,
                   values.isSymbolicLink != true,
                   UUID(uuidString: directory.lastPathComponent) != nil else {
+                if restoreDiagnostics {
+                    restoreTrace(
+                        "CONDITION FAIL: invalid transaction directory path=\(directory.path) " +
+                            "isDirectory=\(String(describing: values.isDirectory)) " +
+                            "isSymbolicLink=\(String(describing: values.isSymbolicLink))"
+                    )
+                }
                 throw WQPatchError.recoveryRequired
             }
             let journalURL = directory.appendingPathComponent(journalName)
             guard fileManager.fileExists(atPath: journalURL.path) else {
+                if restoreDiagnostics {
+                    restoreTrace("CONDITION FAIL: transaction journal missing \(journalURL.path)")
+                }
                 throw WQPatchError.recoveryRequired
             }
-            let journalValues = try journalURL.resourceValues(
-                forKeys: [.isRegularFileKey, .isSymbolicLinkKey]
-            )
+            let journalValues = try restoreTraceStep(
+                "inspect transaction journal file",
+                enabled: restoreDiagnostics
+            ) {
+                try journalURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            }
             guard journalValues.isRegularFile == true,
                   journalValues.isSymbolicLink != true else {
+                if restoreDiagnostics {
+                    restoreTrace(
+                        "CONDITION FAIL: journal is not a regular non-symlink file " +
+                            "path=\(journalURL.path) isRegular=\(String(describing: journalValues.isRegularFile)) " +
+                            "isSymbolicLink=\(String(describing: journalValues.isSymbolicLink))"
+                    )
+                }
                 throw WQPatchError.recoveryRequired
             }
-            let journal = try readJournal(journalURL)
+            let journal = try restoreTraceStep("read and authenticate journal", enabled: restoreDiagnostics) {
+                try readJournal(journalURL)
+            }
             guard journal.projectID == projectID,
                   journal.transactionID.uuidString == directory.lastPathComponent else {
+                if restoreDiagnostics {
+                    restoreTrace(
+                        "CONDITION FAIL: journal IDs do not match location " +
+                            "journalProject=\(journal.projectID) requestedProject=\(projectID) " +
+                            "journalTransaction=\(journal.transactionID) directory=\(directory.lastPathComponent)"
+                    )
+                }
                 throw WQPatchError.recoveryRequired
             }
-            let bundleIDs = try journalBundleIdentifiers(journal)
-            try validateJournalContents(journal, bundleIDs: bundleIDs)
+            let bundleIDs = try restoreTraceStep("derive journal bundle identifiers", enabled: restoreDiagnostics) {
+                try journalBundleIdentifiers(journal)
+            }
+            try restoreTraceStep("validate journal structure and directory plan", enabled: restoreDiagnostics) {
+                try validateJournalContents(
+                    journal,
+                    bundleIDs: bundleIDs,
+                    restoreDiagnostics: restoreDiagnostics
+                )
+            }
             for record in journal.records {
                 guard bundleIDs.contains(record.bundleID ?? journal.bundleID),
                       try WQPatchCodec.canonicalRelative(record.relativePath) == record.relativePath,
                       !record.replacementDigest.isEmpty else {
+                    if restoreDiagnostics {
+                        restoreTrace(
+                            "CONDITION FAIL: invalid journal record path or bundle " +
+                                "bundle=\(record.bundleID ?? journal.bundleID) path=\(record.relativePath)"
+                        )
+                    }
                     throw WQPatchError.recoveryRequired
                 }
                 if record.originalExisted {
                     guard let backupName = record.originalBackup,
-                          let expectedDigest = record.originalDigest,
-                          WQPatchCodec.digest(try readSupportFile(
-                            name: backupName,
-                            directory: directory
-                          )) == expectedDigest else {
+                          let expectedDigest = record.originalDigest else {
+                        if restoreDiagnostics {
+                            restoreTrace("CONDITION FAIL: missing original backup metadata for \(record.relativePath)")
+                        }
+                        throw WQPatchError.recoveryRequired
+                    }
+                    let backupData = try restoreTraceStep(
+                        "read original backup for \(record.relativePath)",
+                        enabled: restoreDiagnostics
+                    ) {
+                        try readSupportFile(name: backupName, directory: directory)
+                    }
+                    let backupMatches = WQPatchCodec.digest(backupData) == expectedDigest
+                    if restoreDiagnostics {
+                        restoreTrace(
+                            "ORIGINAL BACKUP VALIDATION: path=\(record.relativePath) " +
+                                "bytes=\(backupData.count) digestMatches=\(backupMatches)"
+                        )
+                    }
+                    guard backupMatches else {
+                        if restoreDiagnostics {
+                            restoreTrace("CONDITION FAIL: original backup digest mismatch for \(record.relativePath)")
+                        }
                         throw WQPatchError.recoveryRequired
                     }
                 } else if record.originalBackup != nil || record.originalDigest != nil {
+                    if restoreDiagnostics {
+                        restoreTrace("CONDITION FAIL: new target has unexpected original backup metadata \(record.relativePath)")
+                    }
                     throw WQPatchError.recoveryRequired
                 }
             }
@@ -2642,21 +2921,44 @@ enum WQPatchTransaction {
                 guard let recoveryName = journal.recoveryDirectoryName,
                       recoveryName.hasPrefix("recovery-"),
                       UUID(uuidString: String(recoveryName.dropFirst("recovery-".count))) != nil else {
+                    if restoreDiagnostics {
+                        restoreTrace("CONDITION FAIL: restoring journal has invalid recovery directory name")
+                    }
                     throw WQPatchError.recoveryRequired
                 }
                 let recoveryDirectory = directory.appendingPathComponent(
                     recoveryName,
                     isDirectory: true
                 )
-                try SecurePatchFileSystem.validateDirectory(recoveryDirectory)
+                try restoreTraceStep("validate active recovery directory", enabled: restoreDiagnostics) {
+                    try SecurePatchFileSystem.validateDirectory(recoveryDirectory)
+                }
                 for record in journal.records {
                     guard let recoveryFile = record.recoveryFile,
-                          let recoveryMode = record.recoveryMode,
-                          WQPatchCodec.digest(try readSupportFile(
-                            name: recoveryFile,
-                            directory: recoveryDirectory
-                          )) == record.replacementDigest,
-                          recoveryMode == record.replacementMode else {
+                          let recoveryMode = record.recoveryMode else {
+                        if restoreDiagnostics {
+                            restoreTrace("CONDITION FAIL: missing recovery file metadata for \(record.relativePath)")
+                        }
+                        throw WQPatchError.recoveryRequired
+                    }
+                    let recoveryData = try restoreTraceStep(
+                        "read recovery file for \(record.relativePath)",
+                        enabled: restoreDiagnostics
+                    ) {
+                        try readSupportFile(name: recoveryFile, directory: recoveryDirectory)
+                    }
+                    let recoveryDigestMatches = WQPatchCodec.digest(recoveryData) == record.replacementDigest
+                    let recoveryModeMatches = recoveryMode == record.replacementMode
+                    if restoreDiagnostics {
+                        restoreTrace(
+                            "RECOVERY FILE VALIDATION: path=\(record.relativePath) " +
+                                "digestMatches=\(recoveryDigestMatches) modeMatches=\(recoveryModeMatches)"
+                        )
+                    }
+                    guard recoveryDigestMatches, recoveryModeMatches else {
+                        if restoreDiagnostics {
+                            restoreTrace("CONDITION FAIL: recovery file mismatch for \(record.relativePath)")
+                        }
                         throw WQPatchError.recoveryRequired
                     }
                 }
@@ -2670,7 +2972,12 @@ enum WQPatchTransaction {
                 continue
             }
         }
-        guard active.count <= 1 else { throw WQPatchError.recoveryRequired }
+        guard active.count <= 1 else {
+            if restoreDiagnostics {
+                restoreTrace("CONDITION FAIL: multiple active transactions found count=\(active.count)")
+            }
+            throw WQPatchError.recoveryRequired
+        }
         guard let (journal, url) = active.first else { return nil }
         return WQPatchTransactionReceipt(
             transactionID: journal.transactionID,
@@ -2876,12 +3183,23 @@ enum WQPatchTransaction {
         transactionDirectory: URL,
         roots: [String: URL]
     ) throws {
-        guard let recoveryName = journal.recoveryDirectoryName else { throw WQPatchError.recoveryRequired }
+        guard let recoveryName = journal.recoveryDirectoryName else {
+            restoreTrace("CONDITION FAIL: interrupted Restore has no recovery directory name")
+            throw WQPatchError.recoveryRequired
+        }
         let recoveryDirectory = transactionDirectory.appendingPathComponent(recoveryName, isDirectory: true)
         for record in journal.records {
-            let root = try root(for: record, journal: journal, roots: roots)
-            guard let recoveryFile = record.recoveryFile else { throw WQPatchError.recoveryRequired }
-            let restoredCurrent = try readSupportFile(name: recoveryFile, directory: recoveryDirectory)
+            let recordLabel = "\(record.bundleID ?? journal.bundleID):\(record.relativePath)"
+            let root = try restoreTraceStep("resolve rollback root \(recordLabel)") {
+                try root(for: record, journal: journal, roots: roots)
+            }
+            guard let recoveryFile = record.recoveryFile else {
+                restoreTrace("CONDITION FAIL: interrupted Restore lacks recovery file for \(recordLabel)")
+                throw WQPatchError.recoveryRequired
+            }
+            let restoredCurrent = try restoreTraceStep("read rollback snapshot \(recoveryFile)") {
+                try readSupportFile(name: recoveryFile, directory: recoveryDirectory)
+            }
             let current = try SecurePatchFileSystem.readFile(
                 relativePath: record.relativePath,
                 root: root,
@@ -2894,26 +3212,38 @@ enum WQPatchTransaction {
                 let isReplacement = currentDigest == record.replacementDigest
                     && current.mode == record.replacementMode
                 guard isOriginal || isReplacement else {
+                    restoreTrace(
+                        "CONDITION FAIL: rollback current target matches neither original nor replacement " +
+                            "\(recordLabel) mode=\(current.mode)"
+                    )
                     throw WQPatchError.targetModified
                 }
             }
-            try SecurePatchFileSystem.atomicReplace(
-                restoredCurrent,
-                relativePath: record.relativePath,
-                root: root,
-                expectedCurrentDigest: current.map { WQPatchCodec.digest($0.data) },
-                expectedAbsent: current == nil,
-                expectedCurrentMode: current?.mode,
-                mode: record.recoveryMode ?? 0o600
-            )
-            guard try SecurePatchFileSystem.digestFile(relativePath: record.relativePath, root: root)
-                    == record.replacementDigest,
-                  let restored = try SecurePatchFileSystem.readFile(
+            try restoreTraceStep("restore replacement from rollback snapshot \(recordLabel)") {
+                try SecurePatchFileSystem.atomicReplace(
+                    restoredCurrent,
                     relativePath: record.relativePath,
                     root: root,
-                    allowMissing: false
-                  ),
-                  restored.mode == record.recoveryMode else {
+                    expectedCurrentDigest: current.map { WQPatchCodec.digest($0.data) },
+                    expectedAbsent: current == nil,
+                    expectedCurrentMode: current?.mode,
+                    mode: record.recoveryMode ?? 0o600
+                )
+            }
+            let restoredDigest = try SecurePatchFileSystem.digestFile(relativePath: record.relativePath, root: root)
+            let restored = try SecurePatchFileSystem.readFile(
+                relativePath: record.relativePath,
+                root: root,
+                allowMissing: false
+            )
+            let digestMatches = restoredDigest == record.replacementDigest
+            let modeMatches = restored?.mode == record.recoveryMode
+            if !digestMatches || !modeMatches {
+                restoreTrace(
+                    "CONDITION FAIL: rollback snapshot verification failed \(recordLabel) " +
+                        "digestMatches=\(digestMatches) mode=\(String(describing: restored?.mode)) " +
+                        "expectedMode=\(String(describing: record.recoveryMode))"
+                )
                 throw WQPatchError.recoveryRequired
             }
         }
@@ -2926,18 +3256,23 @@ enum WQPatchTransaction {
     ) throws {
         let recoveryName = journal.recoveryDirectoryName
         do {
-            try rollbackRestore(journal: journal, transactionDirectory: transactionDirectory, roots: roots)
+            try restoreTraceStep("restore pre-Restore replacement state") {
+                try rollbackRestore(journal: journal, transactionDirectory: transactionDirectory, roots: roots)
+            }
             journal.status = .applied
             journal.recoveryDirectoryName = nil
             for index in journal.records.indices {
                 journal.records[index].recoveryFile = nil
                 journal.records[index].recoveryMode = nil
             }
-            try writeJournal(&journal, to: transactionDirectory.appendingPathComponent(journalName))
+            try restoreTraceStep("persist recovered applied journal") {
+                try writeJournal(&journal, to: transactionDirectory.appendingPathComponent(journalName))
+            }
             if let recoveryName {
                 try? FileManager.default.removeItem(at: transactionDirectory.appendingPathComponent(recoveryName))
             }
         } catch {
+            restoreTrace("INTERRUPTED RESTORE RECOVERY FAILED: \(String(reflecting: error))")
             throw WQPatchError.recoveryRequired
         }
     }
@@ -3048,35 +3383,67 @@ enum WQPatchTransaction {
 
     private static func validateJournalContents(
         _ journal: Journal,
-        bundleIDs: [String]
+        bundleIDs: [String],
+        restoreDiagnostics: Bool = false
     ) throws {
         if !journal.records.isEmpty {
-            try validateJournalRecords(
-                journal.records,
-                bundleIDs: bundleIDs,
-                legacyBundleID: journal.bundleID
-            )
+            try restoreTraceStep("validate journal file records", enabled: restoreDiagnostics) {
+                try validateJournalRecords(
+                    journal.records,
+                    bundleIDs: bundleIDs,
+                    legacyBundleID: journal.bundleID
+                )
+            }
         }
-        let declaredTargets = try declaredDirectoryTargets(in: journal)
-        let createdTargets = try directoryTargets(in: journal)
+        let declaredTargets = try restoreTraceStep("validate declared directory targets", enabled: restoreDiagnostics) {
+            try declaredDirectoryTargets(in: journal)
+        }
+        let createdTargets = try restoreTraceStep("validate owned directory targets", enabled: restoreDiagnostics) {
+            try directoryTargets(in: journal)
+        }
         if journal.records.isEmpty {
             guard journal.sourceRuleID == nil, !declaredTargets.isEmpty else {
+                if restoreDiagnostics {
+                    restoreTrace(
+                        "CONDITION FAIL: empty journal records require no sourceRuleID and nonempty declarations " +
+                            "sourceRuleID=\(String(describing: journal.sourceRuleID)) declaredCount=\(declaredTargets.count)"
+                    )
+                }
                 throw WQPatchError.recoveryRequired
             }
         }
 
-        let requiredTargets = try requiredDirectoryTargets(
-            records: journal.records,
-            declaredTargets: declaredTargets,
-            legacyBundleID: journal.bundleID
-        )
+        let requiredTargets = try restoreTraceStep("derive required directory targets", enabled: restoreDiagnostics) {
+            try requiredDirectoryTargets(
+                records: journal.records,
+                declaredTargets: declaredTargets,
+                legacyBundleID: journal.bundleID
+            )
+        }
+        if restoreDiagnostics {
+            let display: (TargetPath) -> String = { "\($0.bundleID):\($0.relativePath)" }
+            restoreTrace(
+                "JOURNAL TARGET SETS: required=\(requiredTargets.map(display).sorted()) " +
+                    "declared=\(declaredTargets.map(display)) owned=\(createdTargets.map(display))"
+            )
+        }
         guard createdTargets.allSatisfy({ requiredTargets.contains($0) }) else {
+            if restoreDiagnostics {
+                restoreTrace("CONDITION FAIL: owned directory targets are not a subset of required targets")
+            }
             throw WQPatchError.recoveryRequired
         }
         if journal.schemaVersion == schemaVersion {
             guard let plan = journal.directoryPlan,
                   let createdIdentities = journal.createdDirectoryIdentities,
                   let storedCreatedTargets = journal.createdDirectoryTargets else {
+                if restoreDiagnostics {
+                    restoreTrace(
+                        "CONDITION FAIL: v5 journal missing directory fields " +
+                            "plan=\(journal.directoryPlan != nil) identities=\(journal.createdDirectoryIdentities != nil) " +
+                            "targets=\(journal.createdDirectoryTargets != nil)"
+                    )
+                }
                 throw WQPatchError.recoveryRequired
             }
             let planTargets = plan.map {
@@ -3084,6 +3451,14 @@ enum WQPatchTransaction {
             }
             guard Set(planTargets) == requiredTargets,
                   planTargets.count == Set(planTargets).count else {
+                if restoreDiagnostics {
+                    let display: (TargetPath) -> String = { "\($0.bundleID):\($0.relativePath)" }
+                    restoreTrace(
+                        "CONDITION FAIL: directory plan differs from required targets " +
+                            "plan=\(planTargets.map(display)) required=\(requiredTargets.map(display).sorted()) " +
+                            "planCount=\(planTargets.count) uniquePlanCount=\(Set(planTargets).count)"
+                    )
+                }
                 throw WQPatchError.recoveryRequired
             }
             let identityTargets = createdIdentities.map {
@@ -3092,12 +3467,25 @@ enum WQPatchTransaction {
             guard Set(identityTargets) == Set(storedCreatedTargets),
                   identityTargets.count == Set(identityTargets).count,
                   storedCreatedTargets.count == Set(storedCreatedTargets).count else {
+                if restoreDiagnostics {
+                    let display: (TargetPath) -> String = { "\($0.bundleID):\($0.relativePath)" }
+                    restoreTrace(
+                        "CONDITION FAIL: owned identity targets differ from stored targets " +
+                            "identities=\(identityTargets.map(display)) stored=\(storedCreatedTargets.map(display))"
+                    )
+                }
                 throw WQPatchError.recoveryRequired
             }
             for entry in plan {
                 guard bundleIDs.contains(entry.bundleID),
                       try WQPatchCodec.canonicalRelative(entry.relativePath) == entry.relativePath,
                       entry.preexistingIdentity.map({ $0.device > 0 && $0.inode > 0 }) ?? true else {
+                    if restoreDiagnostics {
+                        restoreTrace(
+                            "CONDITION FAIL: invalid planned directory bundle/path/identity " +
+                                "\(entry.bundleID):\(entry.relativePath) identity=\(identityDescription(entry.preexistingIdentity))"
+                        )
+                    }
                     throw WQPatchError.recoveryRequired
                 }
             }
@@ -3112,6 +3500,12 @@ enum WQPatchTransaction {
                       entry.preexistingIdentity == nil,
                       try WQPatchCodec.canonicalRelative(created.relativePath) == created.relativePath,
                       planTargets.contains(target) else {
+                    if restoreDiagnostics {
+                        restoreTrace(
+                            "CONDITION FAIL: invalid owned directory identity entry " +
+                                "\(created.bundleID):\(created.relativePath) identity=\(identityDescription(created.identity))"
+                        )
+                    }
                     throw WQPatchError.recoveryRequired
                 }
             }
@@ -3126,6 +3520,12 @@ enum WQPatchTransaction {
                       !identityTargets.contains(pending),
                       !storedCreatedTargets.contains(pending),
                       try WQPatchCodec.canonicalRelative(pending.relativePath) == pending.relativePath else {
+                    if restoreDiagnostics {
+                        restoreTrace(
+                            "CONDITION FAIL: invalid pending directory target " +
+                                "\(pending.bundleID):\(pending.relativePath) status=\(journal.status)"
+                        )
+                    }
                     throw WQPatchError.recoveryRequired
                 }
             }
@@ -3134,6 +3534,12 @@ enum WQPatchTransaction {
             for record in journal.records where (record.bundleID ?? journal.bundleID) == directory.bundleID {
                 guard record.relativePath != directory.relativePath,
                       !directory.relativePath.hasPrefix(record.relativePath + "/") else {
+                    if restoreDiagnostics {
+                        restoreTrace(
+                            "CONDITION FAIL: declared directory overlaps file record " +
+                                "\(directory.bundleID):\(directory.relativePath) with \(record.relativePath)"
+                        )
+                    }
                     throw WQPatchError.recoveryRequired
                 }
             }
@@ -3200,19 +3606,42 @@ enum WQPatchTransaction {
 
     private static func rootsForJournal(
         _ journal: Journal,
-        suppliedRoots: [String: URL]
+        suppliedRoots: [String: URL],
+        restoreDiagnostics: Bool = false
     ) throws -> [String: URL] {
         let bundleIDs = try journalBundleIdentifiers(journal)
         let roots = try canonicalRoots(suppliedRoots, for: bundleIDs)
         let fingerprints = journal.containerFingerprints
             ?? [journal.bundleID: journal.containerFingerprint]
         guard Set(fingerprints.keys) == Set(bundleIDs) else {
+            if restoreDiagnostics {
+                restoreTrace(
+                    "CONDITION FAIL: fingerprint bundle keys \(Set(fingerprints.keys)) " +
+                        "do not equal journal bundle IDs \(Set(bundleIDs))"
+                )
+            }
             throw WQPatchError.recoveryRequired
         }
         for bundleID in bundleIDs {
             guard let root = roots[bundleID],
-                  let expected = fingerprints[bundleID],
-                  try SecurePatchFileSystem.fingerprint(root) == expected else {
+                  let expected = fingerprints[bundleID] else {
+                if restoreDiagnostics {
+                    restoreTrace("CONDITION FAIL: missing root or fingerprint for bundle \(bundleID)")
+                }
+                throw WQPatchError.recoveryRequired
+            }
+            let actual = try restoreTraceStep(
+                "compute container fingerprint for \(bundleID)",
+                enabled: restoreDiagnostics
+            ) {
+                try SecurePatchFileSystem.fingerprint(root)
+            }
+            guard actual == expected else {
+                if restoreDiagnostics {
+                    restoreTrace(
+                        "CONDITION FAIL: container fingerprint mismatch for \(bundleID) root=\(root.path)"
+                    )
+                }
                 throw WQPatchError.recoveryRequired
             }
         }
@@ -3279,10 +3708,18 @@ enum WQPatchTransaction {
         if journal.schemaVersion != schemaVersion || journal.integrityTag == nil {
             let legacyCreatedDirectoryTargets = try directoryTargets(in: journal)
             guard legacyCreatedDirectoryTargets.isEmpty else {
+                restoreTrace(
+                    "CONDITION FAIL: legacy directory cleanup has owned targets \(legacyCreatedDirectoryTargets)"
+                )
                 throw WQPatchError.recoveryRequired
             }
             return
         }
+        restoreTrace(
+            "DIRECTORY CLEANUP INPUT: schema=\(journal.schemaVersion) status=\(journal.status) " +
+                "planCount=\(journal.directoryPlan?.count ?? 0) " +
+                "owned=\((journal.createdDirectoryIdentities ?? []).map { "\($0.bundleID):\($0.relativePath)=\(identityDescription($0.identity))" })"
+        )
         try verifyDirectoryPlan(journal, roots: roots, allowRemovedOwned: true)
         let ownedDirectories = journal.createdDirectoryIdentities ?? []
         var removedIndex = 0
@@ -3297,20 +3734,22 @@ enum WQPatchTransaction {
                     return leftDepth == rightDepth ? $0.0 > $1.0 : leftDepth > rightDepth
                 }
             if !entries.isEmpty {
-                try SecurePatchFileSystem.removeEmptyDirectories(
-                    entries,
-                    root: root,
-                    beforeRemove: { _ in
-                        try beforeRemove?(removedIndex)
-                    },
-                    afterQuarantine: { _ in
-                        try afterQuarantine?(removedIndex)
-                    },
-                    afterRemove: { _ in
-                        try afterRemove?(removedIndex)
-                        removedIndex += 1
+                    try restoreTraceStep("remove \(entries.count) owned directories for \(bundleID)") {
+                        try SecurePatchFileSystem.removeEmptyDirectories(
+                            entries,
+                            root: root,
+                            beforeRemove: { _ in
+                                try beforeRemove?(removedIndex)
+                            },
+                            afterQuarantine: { _ in
+                                try afterQuarantine?(removedIndex)
+                            },
+                            afterRemove: { _ in
+                                try afterRemove?(removedIndex)
+                                removedIndex += 1
+                            }
+                        )
                     }
-                )
             }
         }
     }
@@ -3322,27 +3761,94 @@ enum WQPatchTransaction {
     ) throws {
         guard let plan = journal.directoryPlan,
               let owned = journal.createdDirectoryIdentities else {
+            if journal.status == .restoring {
+                restoreTrace(
+                    "CONDITION FAIL: directory plan/owned identities missing " +
+                        "plan=\(journal.directoryPlan != nil) owned=\(journal.createdDirectoryIdentities != nil)"
+                )
+            }
             throw WQPatchError.recoveryRequired
+        }
+        let diagnosing = journal.status == .restoring
+        if diagnosing {
+            restoreTrace(
+                "VERIFY DIRECTORY PLAN START: allowRemovedOwned=\(allowRemovedOwned) " +
+                    "planCount=\(plan.count) ownedCount=\(owned.count)"
+            )
         }
         let ownedByTarget = Dictionary(uniqueKeysWithValues: owned.map {
             (TargetPath(bundleID: $0.bundleID, relativePath: $0.relativePath), $0.identity)
         })
         for entry in plan {
-            guard let root = roots[entry.bundleID] else { throw WQPatchError.recoveryRequired }
             let target = TargetPath(bundleID: entry.bundleID, relativePath: entry.relativePath)
-            let current = try SecurePatchFileSystem.directoryIdentity(
-                relativePath: entry.relativePath,
-                root: root
-            )
+            guard let root = roots[entry.bundleID] else {
+                if diagnosing {
+                    restoreTrace(
+                        "CONDITION FAIL: no root for planned directory \(entry.bundleID):\(entry.relativePath)"
+                    )
+                }
+                throw WQPatchError.recoveryRequired
+            }
+            let current = try restoreTraceStep(
+                "read planned directory identity \(entry.bundleID):\(entry.relativePath)"
+            ) {
+                try SecurePatchFileSystem.directoryIdentity(
+                    relativePath: entry.relativePath,
+                    root: root
+                )
+            }
+            let ownedIdentity = ownedByTarget[target]
+            if diagnosing {
+                restoreTrace(
+                    "DIRECTORY IDENTITY: \(entry.bundleID):\(entry.relativePath) " +
+                        "preexisting=\(identityDescription(entry.preexistingIdentity)) " +
+                        "owned=\(identityDescription(ownedIdentity)) current=\(identityDescription(current))"
+                )
+            }
             if let priorIdentity = entry.preexistingIdentity {
-                guard current == priorIdentity else { throw WQPatchError.recoveryRequired }
-            } else if let createdIdentity = ownedByTarget[target] {
-                if current == nil && allowRemovedOwned { continue }
-                guard current == createdIdentity else { throw WQPatchError.recoveryRequired }
+                guard current == priorIdentity else {
+                    if diagnosing {
+                        restoreTrace(
+                            "CONDITION FAIL: preexisting directory identity mismatch " +
+                                "\(entry.bundleID):\(entry.relativePath) expected=\(identityDescription(priorIdentity)) " +
+                                "actual=\(identityDescription(current))"
+                        )
+                    }
+                    throw WQPatchError.recoveryRequired
+                }
+            } else if let createdIdentity = ownedIdentity {
+                if current == nil && allowRemovedOwned {
+                    if diagnosing {
+                        restoreTrace(
+                            "DIRECTORY PLAN ACCEPT: owned directory already absent " +
+                                "\(entry.bundleID):\(entry.relativePath)"
+                        )
+                    }
+                    continue
+                }
+                guard current == createdIdentity else {
+                    if diagnosing {
+                        restoreTrace(
+                            "CONDITION FAIL: owned directory identity mismatch " +
+                                "\(entry.bundleID):\(entry.relativePath) expected=\(identityDescription(createdIdentity)) " +
+                                "actual=\(identityDescription(current))"
+                        )
+                    }
+                    throw WQPatchError.recoveryRequired
+                }
             } else {
-                guard current == nil else { throw WQPatchError.recoveryRequired }
+                guard current == nil else {
+                    if diagnosing {
+                        restoreTrace(
+                            "CONDITION FAIL: unowned directory unexpectedly exists " +
+                                "\(entry.bundleID):\(entry.relativePath) actual=\(identityDescription(current))"
+                        )
+                    }
+                    throw WQPatchError.recoveryRequired
+                }
             }
         }
+        if diagnosing { restoreTrace("VERIFY DIRECTORY PLAN PASS") }
     }
 
     private static func targetPathSort(_ lhs: TargetPath, _ rhs: TargetPath) -> Bool {
@@ -3368,13 +3874,15 @@ enum WQPatchTransaction {
         projectID: UUID,
         sourceRuleID: UUID? = nil,
         backupRoot: URL,
-        fileManager: FileManager
+        fileManager: FileManager,
+        restoreDiagnostics: Bool = false
     ) throws -> Journal? {
         guard let receipt = try validatedActiveReceiptLocked(
             projectID: projectID,
             sourceRuleID: sourceRuleID,
             backupRoot: backupRoot,
-            fileManager: fileManager
+            fileManager: fileManager,
+            restoreDiagnostics: restoreDiagnostics
         ) else {
             return nil
         }
