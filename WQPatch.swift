@@ -2128,124 +2128,124 @@ enum WQPatchTransaction {
                 detail: "Patch content is present, but no valid active journal proves ownership."
             )
         }
-
-        static func inspectRuleOperation(
-            project: WQPatchProject,
-            ruleID: UUID,
-            containerRoot: URL,
-            backupRoots: [URL],
-            fileManager: FileManager = .default
-        ) throws -> [String: Any] {
-            try WQPatchCodec.validate(project)
-            guard let rule = project.rules.first(where: { $0.id == ruleID }) else {
-                throw WQPatchError.invalidProject
-            }
-            let result = try inspectRuleState(
-                project: project,
-                rule: rule,
-                containerRoot: containerRoot,
-                backupRoots: backupRoots,
-                fileManager: fileManager
-            )
-            var report: [String: Any] = [
-                "state": result.state.rawValue,
-                "detail": result.detail,
-                "ruleID": rule.id.uuidString,
-                "bundleID": rule.bundleID,
-                "relativePath": rule.relativePath
-            ]
-            if let transactionID = result.transactionID {
-                report["transactionID"] = transactionID.uuidString
-            }
-            return report
-        }
-
-        private static func inspectRuleState(
-            project: WQPatchProject,
-            rule: WQPatchRule,
-            containerRoot: URL,
-            backupRoots: [URL],
-            fileManager: FileManager
-        ) throws -> (
-            state: WQPatchInstallationState,
-            transactionID: UUID?,
-            detail: String
-        ) {
-            let root = try SecurePatchFileSystem.canonicalRoot(containerRoot)
-            var active: Journal?
-            for backupRoot in backupRoots where fileManager.fileExists(atPath: backupRoot.path) {
-                guard let receipt = try activeRuleReceipt(
-                    projectID: project.id,
-                    ruleID: rule.id,
-                    bundleID: rule.bundleID,
-                    relativePath: rule.relativePath,
-                    backupRoot: backupRoot,
-                    fileManager: fileManager
-                ) else {
-                    continue
-                }
-                guard active == nil else { throw WQPatchError.recoveryRequired }
-                active = try readJournal(receipt.journalURL)
-            }
-
-            guard let journal = active else {
-                let current = try SecurePatchFileSystem.readFile(
-                    relativePath: rule.relativePath,
-                    root: root,
-                    allowMissing: true
-                )
-                if let current,
-                   WQPatchCodec.digest(current.data) == WQPatchCodec.digest(rule.replacementData) {
-                    return (.recoveryRequired, nil, "Patch content exists without a matching rule journal.")
-                }
-                return (.notInstalled, nil, "No individual replacement transaction exists for this rule.")
-            }
-
-            let suppliedRoots = [rule.bundleID: root]
-            let journalRoots = try rootsForJournal(journal, suppliedRoots: suppliedRoots)
-            guard journal.sourceRuleID == rule.id,
-                  journal.records.count == 1,
-                  let record = journal.records.first,
-                  record.ruleID == rule.id,
-                  record.bundleID == rule.bundleID,
-                  record.relativePath == rule.relativePath,
-                  record.replacementDigest == WQPatchCodec.digest(rule.replacementData) else {
-                return (.recoveryRequired, journal.transactionID, "The rule journal does not match the current rule.")
-            }
-            guard journal.status == .applied else {
-                return (.recoveryRequired, journal.transactionID, "The rule transaction is incomplete.")
-            }
-            guard let targetRoot = journalRoots[rule.bundleID] else {
-                return (.recoveryRequired, journal.transactionID, "The rule destination cannot be resolved.")
-            }
-            let current = try SecurePatchFileSystem.readFile(
-                relativePath: rule.relativePath,
-                root: targetRoot,
-                allowMissing: true
-            )
-            if let current,
-               WQPatchCodec.digest(current.data) == record.replacementDigest,
-               current.mode == record.replacementMode {
-                return (.installed, journal.transactionID, "The target matches the active rule transaction.")
-            }
-            if record.originalExisted,
-               let current,
-               let originalDigest = record.originalDigest,
-               WQPatchCodec.digest(current.data) == originalDigest,
-               current.mode == record.originalMode {
-                return (.recoveryRequired, journal.transactionID, "The journal is active but the original file is present.")
-            }
-            if !record.originalExisted, current == nil {
-                return (.recoveryRequired, journal.transactionID, "The journal is active but its replacement is absent.")
-            }
-            return (.modified, journal.transactionID, "The target no longer matches the rule transaction.")
-        }
         return installationReport(
             .notInstalled,
             project: project,
             matchedTargets: 0,
             detail: "No patch target matches the package and no active transaction exists."
         )
+    }
+
+    static func inspectRuleOperation(
+        project: WQPatchProject,
+        ruleID: UUID,
+        containerRoot: URL,
+        backupRoots: [URL],
+        fileManager: FileManager = .default
+    ) throws -> [String: Any] {
+        try WQPatchCodec.validate(project)
+        guard let rule = project.rules.first(where: { $0.id == ruleID }) else {
+            throw WQPatchError.invalidProject
+        }
+        let result = try inspectRuleState(
+            project: project,
+            rule: rule,
+            containerRoot: containerRoot,
+            backupRoots: backupRoots,
+            fileManager: fileManager
+        )
+        var report: [String: Any] = [
+            "state": result.state.rawValue,
+            "detail": result.detail,
+            "ruleID": rule.id.uuidString,
+            "bundleID": rule.bundleID,
+            "relativePath": rule.relativePath
+        ]
+        if let transactionID = result.transactionID {
+            report["transactionID"] = transactionID.uuidString
+        }
+        return report
+    }
+
+    private static func inspectRuleState(
+        project: WQPatchProject,
+        rule: WQPatchRule,
+        containerRoot: URL,
+        backupRoots: [URL],
+        fileManager: FileManager
+    ) throws -> (
+        state: WQPatchInstallationState,
+        transactionID: UUID?,
+        detail: String
+    ) {
+        let root = try SecurePatchFileSystem.canonicalRoot(containerRoot)
+        var active: Journal?
+        for backupRoot in backupRoots where fileManager.fileExists(atPath: backupRoot.path) {
+            guard let receipt = try activeRuleReceipt(
+                projectID: project.id,
+                ruleID: rule.id,
+                bundleID: rule.bundleID,
+                relativePath: rule.relativePath,
+                backupRoot: backupRoot,
+                fileManager: fileManager
+            ) else {
+                continue
+            }
+            guard active == nil else { throw WQPatchError.recoveryRequired }
+            active = try readJournal(receipt.journalURL)
+        }
+
+        guard let journal = active else {
+            let current = try SecurePatchFileSystem.readFile(
+                relativePath: rule.relativePath,
+                root: root,
+                allowMissing: true
+            )
+            if let current,
+               WQPatchCodec.digest(current.data) == WQPatchCodec.digest(rule.replacementData) {
+                return (.recoveryRequired, nil, "Patch content exists without a matching rule journal.")
+            }
+            return (.notInstalled, nil, "No individual replacement transaction exists for this rule.")
+        }
+
+        let suppliedRoots = [rule.bundleID: root]
+        let journalRoots = try rootsForJournal(journal, suppliedRoots: suppliedRoots)
+        guard journal.sourceRuleID == rule.id,
+              journal.records.count == 1,
+              let record = journal.records.first,
+              record.ruleID == rule.id,
+              record.bundleID == rule.bundleID,
+              record.relativePath == rule.relativePath,
+              record.replacementDigest == WQPatchCodec.digest(rule.replacementData) else {
+            return (.recoveryRequired, journal.transactionID, "The rule journal does not match the current rule.")
+        }
+        guard journal.status == .applied else {
+            return (.recoveryRequired, journal.transactionID, "The rule transaction is incomplete.")
+        }
+        guard let targetRoot = journalRoots[rule.bundleID] else {
+            return (.recoveryRequired, journal.transactionID, "The rule destination cannot be resolved.")
+        }
+        let current = try SecurePatchFileSystem.readFile(
+            relativePath: rule.relativePath,
+            root: targetRoot,
+            allowMissing: true
+        )
+        if let current,
+           WQPatchCodec.digest(current.data) == record.replacementDigest,
+           current.mode == record.replacementMode {
+            return (.installed, journal.transactionID, "The target matches the active rule transaction.")
+        }
+        if record.originalExisted,
+           let current,
+           let originalDigest = record.originalDigest,
+           WQPatchCodec.digest(current.data) == originalDigest,
+           current.mode == record.originalMode {
+            return (.recoveryRequired, journal.transactionID, "The journal is active but the original file is present.")
+        }
+        if !record.originalExisted, current == nil {
+            return (.recoveryRequired, journal.transactionID, "The journal is active but its replacement is absent.")
+        }
+        return (.modified, journal.transactionID, "The target no longer matches the rule transaction.")
     }
 
     private static func installationReport(
@@ -2456,7 +2456,7 @@ enum WQPatchTransaction {
     private static func pathsOverlap(_ first: String, _ second: String) -> Bool {
         let first = WQPatchCodec.collisionPath(first)
         let second = WQPatchCodec.collisionPath(second)
-        first == second || first.hasPrefix(second + "/") || second.hasPrefix(first + "/")
+        return first == second || first.hasPrefix(second + "/") || second.hasPrefix(first + "/")
     }
 
     private static func requiredDirectories(for project: WQPatchProject) throws -> [TargetPath] {
@@ -3894,7 +3894,7 @@ public final class WQPatchManager: NSObject {
         do {
             let project = try projectForRuleOperations(path: path, password: password)
             let backupRoots = [try patchBackupRoot(), try legacyPatchBackupRoot()]
-            var items = try project.rules.map { rule in
+            var items = project.rules.map { rule in
                 var operationState = "ready"
                 var transactionID: String?
                 var operationError: String?
@@ -3974,7 +3974,7 @@ public final class WQPatchManager: NSObject {
                     journalOnlyRules[ruleID, default: []].append(item)
                 }
             }
-            for (ruleID, receipts) in journalOnlyRules {
+            for receipts in journalOnlyRules.values {
                 if receipts.count == 1, let receipt = receipts.first {
                     items.append(receipt)
                 } else if let first = receipts.first {
@@ -4037,7 +4037,7 @@ public final class WQPatchManager: NSObject {
             ) {
                 throw WQPatchError.projectAlreadyApplied
             }
-            try WQPatchTransaction.applyRule(
+            _ = try WQPatchTransaction.applyRule(
                 project: project,
                 ruleID: rule.id,
                 containerRoot: URL(fileURLWithPath: container, isDirectory: true),
