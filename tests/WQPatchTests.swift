@@ -351,6 +351,20 @@ private enum WQPatchTests {
         }
     }
 
+    private static func diagnosticStep<T>(_ name: String, _ operation: () throws -> T) throws -> T {
+        FileHandle.standardError.write(Data("STEP START: \(name)\n".utf8))
+        do {
+            let result = try operation()
+            FileHandle.standardError.write(Data("STEP PASS: \(name)\n".utf8))
+            return result
+        } catch {
+            FileHandle.standardError.write(
+                Data("STEP FAIL: \(name): \(String(reflecting: error))\n".utf8)
+            )
+            throw error
+        }
+    }
+
     private static func testPackageRoundTrips() throws {
         let project = makeProject(name: "Public", rules: [
             makeRule(path: "Documents/sample.bin", replacement: Data("replacement".utf8))
@@ -561,137 +575,240 @@ private enum WQPatchTests {
         let publicProject = makeProject(name: "Public Pass Alias", rules: [
             makeRule(path: "Documents/public.bin", replacement: Data("public".utf8))
         ])
-        let publicPackage = try WQPatchCodec.encode(project: publicProject, password: nil)
-        try WQPatchCodec.validateImportExtension(publicPackage, sourceExtension: "3105")
-        try expectFailure("public package with .3105pass extension is rejected") {
-            try WQPatchCodec.validateImportExtension(publicPackage, sourceExtension: "3105pass")
+        let publicPackage = try diagnosticStep("encode public package") {
+            try WQPatchCodec.encode(project: publicProject, password: nil)
         }
-        try expectFailure("unsupported package extension is rejected") {
-            try WQPatchCodec.validateImportExtension(publicPackage, sourceExtension: "zip")
+        try diagnosticStep("accept public .3105 extension") {
+            try WQPatchCodec.validateImportExtension(publicPackage, sourceExtension: "3105")
         }
-        try check(
-            (try WQPatchCodec.inspect(publicPackage)).isPasswordProtected == false,
-            "public package remains unprotected"
-        )
+        try diagnosticStep("reject public package with .3105pass extension") {
+            try expectFailure("public package with .3105pass extension is rejected") {
+                try WQPatchCodec.validateImportExtension(publicPackage, sourceExtension: "3105pass")
+            }
+        }
+        try diagnosticStep("reject unsupported public package extension") {
+            try expectFailure("unsupported package extension is rejected") {
+                try WQPatchCodec.validateImportExtension(publicPackage, sourceExtension: "zip")
+            }
+        }
+        try diagnosticStep("inspect public protection status") {
+            try check(
+                (try WQPatchCodec.inspect(publicPackage)).isPasswordProtected == false,
+                "public package remains unprotected"
+            )
+        }
 
         let privateProject = makeProject(name: "Private Pass Alias", isPrivate: true, rules: [
             makeRule(path: "Documents/private.bin", replacement: Data("private".utf8))
         ])
-        let privatePackage = try WQPatchCodec.encode(project: privateProject, password: "test pass")
-        try WQPatchCodec.validateImportExtension(privatePackage, sourceExtension: "3105pass")
-        try check(
-            (try WQPatchCodec.inspect(privatePackage)).isPasswordProtected,
-            "protected 3105PATCH package is accepted for .3105pass"
-        )
-        try WQPatchCodec.validateImportExtension(privatePackage, sourceExtension: "3105")
+        let privatePackage = try diagnosticStep("encode protected package") {
+            try WQPatchCodec.encode(project: privateProject, password: "test pass")
+        }
+        try diagnosticStep("accept protected .3105pass extension") {
+            try WQPatchCodec.validateImportExtension(privatePackage, sourceExtension: "3105pass")
+        }
+        try diagnosticStep("inspect protected package flag") {
+            try check(
+                (try WQPatchCodec.inspect(privatePackage)).isPasswordProtected,
+                "protected 3105PATCH package is accepted for .3105pass"
+            )
+        }
+        try diagnosticStep("accept protected package with .3105 extension") {
+            try WQPatchCodec.validateImportExtension(privatePackage, sourceExtension: "3105")
+        }
 
         var truncated = privatePackage
         truncated.removeLast(12)
-        try expectFailure("truncated private .3105pass package is rejected") {
-            _ = try WQPatchCodec.decode(truncated, password: "test pass")
+        try diagnosticStep("reject truncated protected package") {
+            try expectFailure("truncated private .3105pass package is rejected") {
+                _ = try WQPatchCodec.decode(truncated, password: "test pass")
+            }
         }
 
         var corrupt = privatePackage
         corrupt[corrupt.count - 1] ^= 0x01
-        try expectFailure("corrupted private .3105pass package is rejected") {
-            _ = try WQPatchCodec.decode(corrupt, password: "test pass")
-        }
-
-        try expectFailure("wrong password is rejected") {
-            _ = try WQPatchCodec.decode(privatePackage, password: "wrong pass")
-        }
-        try expectFailure("unsupported extension is rejected") {
-            try WQPatchCodec.validateImportExtension(privatePackage, sourceExtension: "zip")
-        }
-
-        try withTemporaryDirectory { directory in
-            let source = directory.appendingPathComponent("private.3105pass")
-            let importedRoot = directory.appendingPathComponent("Imported", isDirectory: true)
-            let exported = directory.appendingPathComponent("exported.3105pass")
-            try privatePackage.write(to: source)
-            let rejectedRoot = directory.appendingPathComponent("Rejected", isDirectory: true)
-            try expectFailure("protected import rejects an incorrect password") {
-                _ = try WQPatchPackageStore.importPackage(
-                    from: source,
-                    password: "wrong pass",
-                    into: rejectedRoot
-                )
+        try diagnosticStep("reject corrupted protected package") {
+            try expectFailure("corrupted private .3105pass package is rejected") {
+                _ = try WQPatchCodec.decode(corrupt, password: "test pass")
             }
-            try check(
-                !FileManager.default.fileExists(atPath: rejectedRoot.path),
-                "failed protected import leaves no package or Workspace"
-            )
-            let imported = try WQPatchPackageStore.importPackage(
-                from: source,
-                password: "test pass",
-                into: importedRoot
-            )
-            try check(imported.pathExtension.lowercased() == "3105pass",
-                      "protected import is stored with .3105pass")
-            try check(
-                try WQPatchWorkspaceStore.workspaceURL(
-                    projectID: privateProject.id,
-                    in: importedRoot
-                ) == nil,
-                "imported private packages do not expose an editable Workspace"
-            )
-            try expectFailure("duplicate protected package imports are rejected") {
-                _ = try WQPatchPackageStore.importPackage(
-                    from: source,
-                    password: "test pass",
-                    into: importedRoot
-                )
-            }
-            try WQPatchPackageStore.exportPackage(
-                at: imported,
-                password: "test pass",
-                to: exported
-            )
-            let exportedData = try Data(contentsOf: exported)
-            try check(
-                (try WQPatchCodec.inspect(exportedData)).isPasswordProtected,
-                "protected export remains password protected"
-            )
-            let exportedProject = try WQPatchCodec.decode(exportedData, password: "test pass")
-            try check(
-                exportedProject == privateProject,
-                "an imported private package can be exported again without losing its contents"
-            )
+        }
 
-            let container = directory.appendingPathComponent("private-container", isDirectory: true)
-            let target = container.appendingPathComponent("Documents/private.bin")
-            try FileManager.default.createDirectory(
-                at: target.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            try Data("original".utf8).write(to: target)
-            let backups = directory.appendingPathComponent("private-backups", isDirectory: true)
-            _ = try WQPatchTransaction.apply(
-                project: exportedProject,
-                containerRoot: container,
-                backupRoot: backups
-            )
-            try check(
-                try Data(contentsOf: target) == Data("private".utf8),
-                "the validated private package applies its replacement content"
-            )
-            try WQPatchTransaction.restore(
-                projectID: exportedProject.id,
-                containerRoot: container,
-                backupRoot: backups
-            )
-            try check(
-                try Data(contentsOf: target) == Data("original".utf8),
-                "restoring the private package returns the original file"
-            )
-            let publicSource = directory.appendingPathComponent("public.3105pass")
-            try publicPackage.write(to: publicSource)
-            try expectFailure("normal public package cannot masquerade as protected .3105pass") {
-                _ = try WQPatchPackageStore.importPackage(
-                    from: publicSource,
-                    password: nil,
-                    into: importedRoot
+        try diagnosticStep("reject wrong protected-package password") {
+            try expectFailure("wrong password is rejected") {
+                _ = try WQPatchCodec.decode(privatePackage, password: "wrong pass")
+            }
+        }
+        try diagnosticStep("reject unsupported protected-package extension") {
+            try expectFailure("unsupported extension is rejected") {
+                try WQPatchCodec.validateImportExtension(privatePackage, sourceExtension: "zip")
+            }
+        }
+
+        try diagnosticStep("temporary package and transaction filesystem sequence") {
+            try withTemporaryDirectory { directory in
+                FileHandle.standardError.write(
+                    Data("TEMP ROOT: \(directory.path)\n".utf8)
                 )
+                let source = directory.appendingPathComponent("private.3105pass")
+                let importedRoot = directory.appendingPathComponent("Imported", isDirectory: true)
+                let exported = directory.appendingPathComponent("exported.3105pass")
+                try diagnosticStep("write protected package source") {
+                    try privatePackage.write(to: source)
+                }
+                let rejectedRoot = directory.appendingPathComponent("Rejected", isDirectory: true)
+                try diagnosticStep("reject import with incorrect password") {
+                    try expectFailure("protected import rejects an incorrect password") {
+                        _ = try WQPatchPackageStore.importPackage(
+                            from: source,
+                            password: "wrong pass",
+                            into: rejectedRoot
+                        )
+                    }
+                }
+                try diagnosticStep("confirm failed import leaves no destination") {
+                    try check(
+                        !FileManager.default.fileExists(atPath: rejectedRoot.path),
+                        "failed protected import leaves no package or Workspace"
+                    )
+                }
+                let imported = try diagnosticStep("import protected package with correct password") {
+                    try WQPatchPackageStore.importPackage(
+                        from: source,
+                        password: "test pass",
+                        into: importedRoot
+                    )
+                }
+                try diagnosticStep("verify imported extension") {
+                    try check(
+                        imported.pathExtension.lowercased() == "3105pass",
+                        "protected import is stored with .3105pass"
+                    )
+                }
+                try diagnosticStep("verify private import has no editable Workspace") {
+                    try check(
+                        try WQPatchWorkspaceStore.workspaceURL(
+                            projectID: privateProject.id,
+                            in: importedRoot
+                        ) == nil,
+                        "imported private packages do not expose an editable Workspace"
+                    )
+                }
+                try diagnosticStep("reject duplicate protected import") {
+                    try expectFailure("duplicate protected package imports are rejected") {
+                        _ = try WQPatchPackageStore.importPackage(
+                            from: source,
+                            password: "test pass",
+                            into: importedRoot
+                        )
+                    }
+                }
+                try diagnosticStep("export protected package") {
+                    try WQPatchPackageStore.exportPackage(
+                        at: imported,
+                        password: "test pass",
+                        to: exported
+                    )
+                }
+                let exportedData = try diagnosticStep("read exported protected package") {
+                    try Data(contentsOf: exported)
+                }
+                try diagnosticStep("verify exported package protection") {
+                    try check(
+                        (try WQPatchCodec.inspect(exportedData)).isPasswordProtected,
+                        "protected export remains password protected"
+                    )
+                }
+                let exportedProject = try diagnosticStep("decode exported protected package") {
+                    try WQPatchCodec.decode(exportedData, password: "test pass")
+                }
+                try diagnosticStep("compare exported project metadata and content") {
+                    try check(
+                        exportedProject == privateProject,
+                        "an imported private package can be exported again without losing its contents"
+                    )
+                }
+
+                let container = directory.appendingPathComponent("private-container", isDirectory: true)
+                let target = container.appendingPathComponent("Documents/private.bin")
+                try diagnosticStep("create apply container and original file") {
+                    try FileManager.default.createDirectory(
+                        at: target.deletingLastPathComponent(),
+                        withIntermediateDirectories: true
+                    )
+                    try Data("original".utf8).write(to: target)
+                }
+                let backups = directory.appendingPathComponent("private-backups", isDirectory: true)
+                let receipt = try diagnosticStep("apply imported protected project") {
+                    try WQPatchTransaction.apply(
+                        project: exportedProject,
+                        containerRoot: container,
+                        backupRoot: backups
+                    )
+                }
+                let appliedJournal = try diagnosticStep("read journal before restore") {
+                    try PropertyListDecoder().decode(
+                        TestJournal.self,
+                        from: Data(contentsOf: receipt.journalURL)
+                    )
+                }
+                let ownedDirectories = (appliedJournal.createdDirectoryIdentities ?? []).map {
+                    "\($0.relativePath)=\($0.identity.device):\($0.identity.inode)"
+                }.joined(separator: ",")
+                let pendingTarget = appliedJournal.pendingDirectoryTarget.map {
+                    "\($0.bundleID):\($0.relativePath)"
+                } ?? "nil"
+                let plannedDirectories = (appliedJournal.directoryPlan ?? []).map { entry in
+                    let identity = entry.preexistingIdentity.map {
+                        "\($0.device):\($0.inode)"
+                    } ?? "created"
+                    return "\(entry.bundleID):\(entry.relativePath)=\(identity)"
+                }.joined(separator: ",")
+                let journalRecords = appliedJournal.records.map { record in
+                    "\(record.relativePath):original=\(record.originalExisted):recovery=\(record.recoveryFile ?? "nil")"
+                }.joined(separator: ",")
+                let journalSnapshot = "JOURNAL SNAPSHOT: file=\(receipt.journalURL.path) "
+                    + "schema=\(appliedJournal.schemaVersion) status=\(appliedJournal.status) "
+                    + "project=\(appliedJournal.projectID) transaction=\(appliedJournal.transactionID) "
+                    + "tagBytes=\(appliedJournal.integrityTag?.count ?? 0) "
+                    + "recoveryDirectory=\(appliedJournal.recoveryDirectoryName ?? "nil") "
+                    + "pending=\(pendingTarget) plannedDirectories=[\(plannedDirectories)] "
+                    + "ownedDirectories=[\(ownedDirectories)] records=[\(journalRecords)] "
+                    + "container=\(container.path) backups=\(backups.path)\n"
+                FileHandle.standardError.write(
+                    Data(journalSnapshot.utf8)
+                )
+                try diagnosticStep("verify applied replacement bytes") {
+                    try check(
+                        try Data(contentsOf: target) == Data("private".utf8),
+                        "the validated private package applies its replacement content"
+                    )
+                }
+                try diagnosticStep("restore imported protected project") {
+                    try WQPatchTransaction.restore(
+                        projectID: exportedProject.id,
+                        containerRoot: container,
+                        backupRoot: backups
+                    )
+                }
+                try diagnosticStep("verify restored original bytes") {
+                    try check(
+                        try Data(contentsOf: target) == Data("original".utf8),
+                        "restoring the private package returns the original file"
+                    )
+                }
+                let publicSource = directory.appendingPathComponent("public.3105pass")
+                try diagnosticStep("write public package with protected extension") {
+                    try publicPackage.write(to: publicSource)
+                }
+                try diagnosticStep("reject public package fraudulently named .3105pass") {
+                    try expectFailure("normal public package cannot masquerade as protected .3105pass") {
+                        _ = try WQPatchPackageStore.importPackage(
+                            from: publicSource,
+                            password: nil,
+                            into: importedRoot
+                        )
+                    }
+                }
             }
         }
     }
