@@ -20,6 +20,12 @@ enum WQPatchError: Error, LocalizedError {
     case restoreRulesIndividually
     case targetModified
     case recoveryRequired
+    case journalKeyMissing
+    case journalKeyAccessDenied
+    case journalKeychainFailure(OSStatus)
+    case journalCorrupt
+    case journalTooLarge
+    case journalStructureInvalid
     case cannotCreate
     case applyFailed
     case restoreFailed
@@ -42,12 +48,88 @@ enum WQPatchError: Error, LocalizedError {
         case .restoreRulesIndividually: return "Restore each applied file from Patch Files."
         case .targetModified: return "A target file changed outside the patch operation."
         case .recoveryRequired: return "The operation failed and recovery data was preserved."
+        case .journalKeyMissing:
+            return "The journal integrity key is missing. Journal data was preserved; restore requires recovery."
+        case .journalKeyAccessDenied:
+            return "The journal integrity key is currently unavailable or access was denied. No recovery data was changed."
+        case .journalKeychainFailure(let status):
+            return "The journal integrity key could not be accessed in Keychain (status \(status)). No recovery data was changed."
+        case .journalCorrupt: return "The transaction journal is corrupt or its integrity check failed."
+        case .journalTooLarge: return "The transaction journal exceeds the supported size limit."
+        case .journalStructureInvalid: return "The transaction journal contains too many or inconsistent entries."
         case .cannotCreate: return "The patch could not be created."
         case .applyFailed: return "The patch could not be applied safely."
         case .restoreFailed: return "The patch could not be restored safely."
         }
     }
 
+}
+
+protocol WQPatchJournalKeyStore {
+    func readKey() throws -> Data
+    func createKeyIfAbsent() throws -> Data
+}
+
+private struct KeychainWQPatchJournalKeyStore: WQPatchJournalKeyStore {
+    private let service: String
+    private let account = "v1"
+
+    init(service: String) {
+        self.service = service
+    }
+
+    func readKey() throws -> Data {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess else { throw Self.error(for: status) }
+        guard let key = result as? Data, key.count == 32 else {
+            throw WQPatchError.journalKeychainFailure(errSecDecode)
+        }
+        return key
+    }
+
+    func createKeyIfAbsent() throws -> Data {
+        do {
+            return try readKey()
+        } catch let error as WQPatchError {
+            guard case .journalKeyMissing = error else { throw error }
+        }
+        var key = Data(count: 32)
+        let randomStatus = key.withUnsafeMutableBytes { bytes in
+            guard let baseAddress = bytes.baseAddress else { return errSecParam }
+            return SecRandomCopyBytes(kSecRandomDefault, bytes.count, baseAddress)
+        }
+        guard randomStatus == errSecSuccess else { throw Self.error(for: randomStatus) }
+        let item: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+            kSecValueData as String: key
+        ]
+        let addStatus = SecItemAdd(item as CFDictionary, nil)
+        if addStatus == errSecSuccess { return key }
+        if addStatus == errSecDuplicateItem { return try readKey() }
+        throw Self.error(for: addStatus)
+    }
+
+    private static func error(for status: OSStatus) -> WQPatchError {
+        switch status {
+        case errSecItemNotFound:
+            return .journalKeyMissing
+        case errSecInteractionNotAllowed, errSecAuthFailed, errSecUserCanceled:
+            return .journalKeyAccessDenied
+        default:
+            return .journalKeychainFailure(status)
+        }
+    }
 }
 
 struct WQPatchRule: Codable, Hashable {
@@ -62,6 +144,11 @@ struct WQPatchDirectory: Codable, Hashable {
     let id: UUID
     let bundleID: String
     let relativePath: String
+}
+
+private struct WQPatchDirectoryIdentity: Codable, Equatable, Hashable {
+    let device: UInt64
+    let inode: UInt64
 }
 
 struct WQPatchProject: Codable, Hashable {
@@ -363,12 +450,12 @@ enum WQPatchCodec {
     }
 
     static func validateImportExtension(_ data: Data, sourceExtension: String) throws {
-        let extension = sourceExtension.lowercased()
-        guard extension == "3105" || extension == "3105pass" else {
+        let fileExtension = sourceExtension.lowercased()
+        guard fileExtension == "3105" || fileExtension == "3105pass" else {
             throw WQPatchError.unsupportedFormat
         }
         let summary = try inspect(data)
-        if extension == "3105pass" && !summary.isPasswordProtected {
+        if fileExtension == "3105pass" && !summary.isPasswordProtected {
             throw WQPatchError.unsupportedFormat
         }
     }
@@ -984,6 +1071,8 @@ enum WQPatchInstallationState: String {
 }
 
 enum WQPatchTransaction {
+    private struct DirectoryRemovalFailure: Error {}
+
     private enum Status: String, Codable {
         case prepared
         case applying
@@ -1012,6 +1101,18 @@ enum WQPatchTransaction {
         let relativePath: String
     }
 
+    private struct DirectoryPlanEntry: Codable, Equatable {
+        let bundleID: String
+        let relativePath: String
+        let preexistingIdentity: WQPatchDirectoryIdentity?
+    }
+
+    private struct CreatedDirectory: Codable, Equatable {
+        let bundleID: String
+        let relativePath: String
+        let identity: WQPatchDirectoryIdentity
+    }
+
     private struct Journal: Codable {
         let schemaVersion: Int
         let transactionID: UUID
@@ -1027,7 +1128,12 @@ enum WQPatchTransaction {
         var restoreAttempts: [RestoreAttempt]? = nil
         let bundleIdentifiers: [String]?
         let containerFingerprints: [String: Data]?
-        let createdDirectoryTargets: [TargetPath]?
+        var createdDirectoryTargets: [TargetPath]?
+        let declaredDirectoryTargets: [TargetPath]?
+        var directoryPlan: [DirectoryPlanEntry]?
+        var createdDirectoryIdentities: [CreatedDirectory]?
+        var integrityTag: Data?
+        var pendingDirectoryTarget: TargetPath?
     }
 
     private struct RestoreAttempt: Codable {
@@ -1037,7 +1143,24 @@ enum WQPatchTransaction {
 
     private static let journalName = "journal.plist"
     private static let minimumJournalSchemaVersion = 1
-    private static let schemaVersion = 3
+    private static let schemaVersion = 5
+    private static let maximumJournalBytes = 32 * 1_024 * 1_024
+    private static let maximumJournalEntries = 65_536
+    private static let journalIntegrityService = "WQFiles.WQPatch.JournalIntegrity"
+    private static let journalIntegrityAccount = "v1"
+
+#if WQPATCH_TESTING
+    private static var testJournalIntegrityKey: Data?
+    private static var testJournalKeyStore: WQPatchJournalKeyStore?
+
+    static func setTestJournalIntegrityKey(_ key: Data?) {
+        testJournalIntegrityKey = key
+    }
+
+    static func setTestJournalKeyStore(_ keyStore: WQPatchJournalKeyStore?) {
+        testJournalKeyStore = keyStore
+    }
+#endif
 
     static func apply(
         project: WQPatchProject,
@@ -1045,6 +1168,11 @@ enum WQPatchTransaction {
         backupRoot: URL,
         sourceRuleID: UUID? = nil,
         beforeWrite: ((Int) throws -> Void)? = nil,
+        beforeDirectoryCreate: ((Int) throws -> Void)? = nil,
+        afterDirectoryMkdir: ((Int) throws -> Void)? = nil,
+        afterDirectoryCreate: ((Int) throws -> Void)? = nil,
+        beforeJournalWrite: ((String) throws -> Void)? = nil,
+        afterJournalWrite: ((String) throws -> Void)? = nil,
         fileManager: FileManager = .default
     ) throws -> WQPatchTransactionReceipt {
         guard project.allBundleIdentifiers.count == 1,
@@ -1057,6 +1185,11 @@ enum WQPatchTransaction {
             backupRoot: backupRoot,
             sourceRuleID: sourceRuleID,
             beforeWrite: beforeWrite,
+            beforeDirectoryCreate: beforeDirectoryCreate,
+            afterDirectoryMkdir: afterDirectoryMkdir,
+            afterDirectoryCreate: afterDirectoryCreate,
+            beforeJournalWrite: beforeJournalWrite,
+            afterJournalWrite: afterJournalWrite,
             fileManager: fileManager
         )
     }
@@ -1067,11 +1200,17 @@ enum WQPatchTransaction {
         backupRoot: URL,
         sourceRuleID: UUID? = nil,
         beforeWrite: ((Int) throws -> Void)? = nil,
+        beforeDirectoryCreate: ((Int) throws -> Void)? = nil,
+        afterDirectoryMkdir: ((Int) throws -> Void)? = nil,
+        afterDirectoryCreate: ((Int) throws -> Void)? = nil,
+        beforeJournalWrite: ((String) throws -> Void)? = nil,
+        afterJournalWrite: ((String) throws -> Void)? = nil,
         fileManager: FileManager = .default
     ) throws -> WQPatchTransactionReceipt {
         guard !project.rules.isEmpty || !project.directories.isEmpty else {
             throw WQPatchError.invalidProject
         }
+        try WQPatchCodec.validate(project)
         if let sourceRuleID {
             guard project.rules.count == 1,
                   project.rules.first?.id == sourceRuleID,
@@ -1087,6 +1226,11 @@ enum WQPatchTransaction {
                 backupRoot: backupRoot,
                 sourceRuleID: sourceRuleID,
                 beforeWrite: beforeWrite,
+                beforeDirectoryCreate: beforeDirectoryCreate,
+                afterDirectoryMkdir: afterDirectoryMkdir,
+                afterDirectoryCreate: afterDirectoryCreate,
+                beforeJournalWrite: beforeJournalWrite,
+                afterJournalWrite: afterJournalWrite,
                 fileManager: fileManager
             )
         }
@@ -1182,9 +1326,13 @@ enum WQPatchTransaction {
         backupRoot: URL,
         sourceRuleID: UUID?,
         beforeWrite: ((Int) throws -> Void)?,
+        beforeDirectoryCreate: ((Int) throws -> Void)?,
+        afterDirectoryMkdir: ((Int) throws -> Void)?,
+        afterDirectoryCreate: ((Int) throws -> Void)?,
+        beforeJournalWrite: ((String) throws -> Void)?,
+        afterJournalWrite: ((String) throws -> Void)?,
         fileManager: FileManager
     ) throws -> WQPatchTransactionReceipt {
-        try WQPatchCodec.validate(project)
         let bundleIDs = project.allBundleIdentifiers
         let roots = try canonicalRoots(suppliedRoots, for: bundleIDs)
         guard let primaryBundleID = bundleIDs.first,
@@ -1207,15 +1355,22 @@ enum WQPatchTransaction {
             backupRoot: backupRoot,
             fileManager: fileManager
         )
+        try ensureJournalIntegrityKeyExists()
         let directoryTargets = try requiredDirectories(for: project)
-        var createdDirectoryTargets = Set<TargetPath>()
-        for target in directoryTargets {
+        let declaredDirectoryTargets = project.directories.map {
+            TargetPath(bundleID: $0.bundleID, relativePath: $0.relativePath)
+        }.sorted(by: targetPathSort)
+        let directoryPlan = try directoryTargets.map { target -> DirectoryPlanEntry in
             guard let root = roots[target.bundleID] else { throw WQPatchError.invalidBundle }
-            for path in try SecurePatchFileSystem.missingDirectories([target.relativePath], root: root) {
-                createdDirectoryTargets.insert(TargetPath(bundleID: target.bundleID, relativePath: path))
-            }
+            return DirectoryPlanEntry(
+                bundleID: target.bundleID,
+                relativePath: target.relativePath,
+                preexistingIdentity: try SecurePatchFileSystem.directoryIdentity(
+                    relativePath: target.relativePath,
+                    root: root
+                )
+            )
         }
-        let orderedCreatedDirectories = createdDirectoryTargets.sorted(by: targetPathSort)
         for rule in project.rules {
             guard let root = roots[rule.bundleID] else { throw WQPatchError.invalidBundle }
             try SecurePatchFileSystem.validateWritableParents(
@@ -1223,7 +1378,7 @@ enum WQPatchTransaction {
                 root: root
             )
         }
-        for target in orderedCreatedDirectories {
+        for target in directoryPlan where target.preexistingIdentity == nil {
             guard let root = roots[target.bundleID] else { throw WQPatchError.invalidBundle }
             try SecurePatchFileSystem.validateWritableParents(
                 for: [target.relativePath],
@@ -1302,11 +1457,18 @@ enum WQPatchTransaction {
             containerFingerprints: try Dictionary(uniqueKeysWithValues: roots.map {
                 ($0.key, try SecurePatchFileSystem.fingerprint($0.value))
             }),
-            createdDirectoryTargets: orderedCreatedDirectories
+            createdDirectoryTargets: [],
+            declaredDirectoryTargets: declaredDirectoryTargets,
+            directoryPlan: directoryPlan,
+            createdDirectoryIdentities: [],
+            integrityTag: nil,
+            pendingDirectoryTarget: nil
         )
         let journalURL = transactionDirectory.appendingPathComponent(journalName)
         do {
-            try writeJournal(journal, to: journalURL)
+            try beforeJournalWrite?("prepared")
+            try writeJournal(&journal, to: journalURL)
+            try afterJournalWrite?("prepared")
         } catch {
             try? fileManager.removeItem(at: transactionDirectory)
             throw WQPatchError.applyFailed
@@ -1314,11 +1476,40 @@ enum WQPatchTransaction {
 
         do {
             journal.status = .applying
-            try writeJournal(journal, to: journalURL)
-            for target in orderedCreatedDirectories {
-                guard let root = roots[target.bundleID] else { throw WQPatchError.invalidBundle }
-                try SecurePatchFileSystem.createDirectories([target.relativePath], root: root)
+            try beforeJournalWrite?("applying")
+            try writeJournal(&journal, to: journalURL)
+            try afterJournalWrite?("applying")
+            for (index, planEntry) in directoryPlan.enumerated() {
+                guard let root = roots[planEntry.bundleID] else { throw WQPatchError.invalidBundle }
+                try verifyDirectoryPlan(journal, roots: roots, allowRemovedOwned: false)
+                guard planEntry.preexistingIdentity == nil else { continue }
+                let target = TargetPath(
+                    bundleID: planEntry.bundleID,
+                    relativePath: planEntry.relativePath
+                )
+                journal.pendingDirectoryTarget = target
+                try writeJournal(&journal, to: journalURL)
+                try beforeDirectoryCreate?(index)
+                let identity = try SecurePatchFileSystem.createDirectory(
+                    relativePath: planEntry.relativePath,
+                    root: root,
+                    afterMkdir: { try afterDirectoryMkdir?(index) }
+                )
+                let created = CreatedDirectory(
+                    bundleID: planEntry.bundleID,
+                    relativePath: planEntry.relativePath,
+                    identity: identity
+                )
+                journal.createdDirectoryIdentities?.append(created)
+                journal.createdDirectoryTargets?.append(TargetPath(
+                    bundleID: planEntry.bundleID,
+                    relativePath: planEntry.relativePath
+                ))
+                journal.pendingDirectoryTarget = nil
+                try writeJournal(&journal, to: journalURL)
+                try afterDirectoryCreate?(index)
             }
+            try verifyDirectoryPlan(journal, roots: roots, allowUncreated: false)
             for (index, record) in records.enumerated() {
                 try beforeWrite?(index)
                 guard let bundleID = record.bundleID,
@@ -1349,7 +1540,9 @@ enum WQPatchTransaction {
                 }
             }
             journal.status = .applied
-            try writeJournal(journal, to: journalURL)
+            try beforeJournalWrite?("applied")
+            try writeJournal(&journal, to: journalURL)
+            try afterJournalWrite?("applied")
             return WQPatchTransactionReceipt(
                 transactionID: transactionID,
                 projectID: project.id,
@@ -1359,13 +1552,13 @@ enum WQPatchTransaction {
             let operationError = error
             do {
                 try rollbackApply(
-                    journal: journal,
+                    journal: &journal,
                     transactionDirectory: transactionDirectory,
                     roots: roots,
                     fileManager: fileManager
                 )
                 journal.status = .rolledBack
-                try writeJournal(journal, to: journalURL)
+                try writeJournal(&journal, to: journalURL)
             } catch {
                 throw WQPatchError.recoveryRequired
             }
@@ -1380,6 +1573,9 @@ enum WQPatchTransaction {
         containerRoot: URL,
         backupRoot: URL,
         beforeWrite: ((Int) throws -> Void)? = nil,
+        beforeDirectoryRemoval: ((Int) throws -> Void)? = nil,
+        afterDirectoryQuarantine: ((Int) throws -> Void)? = nil,
+        afterDirectoryRemoval: ((Int) throws -> Void)? = nil,
         fileManager: FileManager = .default
     ) throws {
         let bundleIDs = try SecurePatchFileSystem.withTransactionLock(at: backupRoot) {
@@ -1403,6 +1599,9 @@ enum WQPatchTransaction {
             containerRoots: [bundleID: containerRoot],
             backupRoot: backupRoot,
             beforeWrite: beforeWrite,
+            beforeDirectoryRemoval: beforeDirectoryRemoval,
+            afterDirectoryQuarantine: afterDirectoryQuarantine,
+            afterDirectoryRemoval: afterDirectoryRemoval,
             fileManager: fileManager
         )
     }
@@ -1414,6 +1613,9 @@ enum WQPatchTransaction {
         containerRoots: [String: URL],
         backupRoot: URL,
         beforeWrite: ((Int) throws -> Void)? = nil,
+        beforeDirectoryRemoval: ((Int) throws -> Void)? = nil,
+        afterDirectoryQuarantine: ((Int) throws -> Void)? = nil,
+        afterDirectoryRemoval: ((Int) throws -> Void)? = nil,
         fileManager: FileManager = .default
     ) throws {
         do {
@@ -1425,11 +1627,23 @@ enum WQPatchTransaction {
                     containerRoots: containerRoots,
                     backupRoot: backupRoot,
                     beforeWrite: beforeWrite,
+                    beforeDirectoryRemoval: beforeDirectoryRemoval,
+                    afterDirectoryQuarantine: afterDirectoryQuarantine,
+                    afterDirectoryRemoval: afterDirectoryRemoval,
                     fileManager: fileManager
                 )
             }
         } catch {
             let operationError = error
+            if let patchError = operationError as? WQPatchError {
+                switch patchError {
+                case .journalKeyMissing, .journalKeyAccessDenied, .journalKeychainFailure,
+                     .journalCorrupt, .journalTooLarge, .journalStructureInvalid:
+                    throw patchError
+                default:
+                    break
+                }
+            }
             do {
                 try SecurePatchFileSystem.withTransactionLock(at: backupRoot) {
                     try recordRestoreAttempt(
@@ -1454,6 +1668,9 @@ enum WQPatchTransaction {
         containerRoots suppliedRoots: [String: URL],
         backupRoot: URL,
         beforeWrite: ((Int) throws -> Void)?,
+        beforeDirectoryRemoval: ((Int) throws -> Void)?,
+        afterDirectoryQuarantine: ((Int) throws -> Void)?,
+        afterDirectoryRemoval: ((Int) throws -> Void)?,
         fileManager: FileManager
     ) throws {
         guard var journal = try activeJournal(
@@ -1469,6 +1686,12 @@ enum WQPatchTransaction {
         }
         let roots = try rootsForJournal(journal, suppliedRoots: suppliedRoots)
         let transactionDirectory = journalURL(for: journal, backupRoot: backupRoot)
+        if journal.schemaVersion < schemaVersion {
+            let legacyCreatedDirectoryTargets = try directoryTargets(in: journal)
+            guard legacyCreatedDirectoryTargets.isEmpty else {
+                throw WQPatchError.recoveryRequired
+            }
+        }
 
         if journal.status == .restoring {
             try recoverInterruptedRestore(
@@ -1479,13 +1702,13 @@ enum WQPatchTransaction {
         }
         if journal.status == .prepared || journal.status == .applying {
             try rollbackApply(
-                journal: journal,
+                journal: &journal,
                 transactionDirectory: transactionDirectory,
                 roots: roots,
                 fileManager: fileManager
             )
             journal.status = .rolledBack
-            try writeJournal(journal, to: journalURL(for: journal, backupRoot: backupRoot))
+            try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
             return
         }
         guard journal.status == .applied else { throw WQPatchError.restoreFailed }
@@ -1526,7 +1749,7 @@ enum WQPatchTransaction {
         }
         journal.status = .restoring
         journal.recoveryDirectoryName = recoveryDirectory.lastPathComponent
-        try writeJournal(journal, to: journalURL(for: journal, backupRoot: backupRoot))
+        try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
 
         do {
             for (index, record) in journal.records.enumerated().reversed() {
@@ -1566,12 +1789,22 @@ enum WQPatchTransaction {
                     )
                 }
             }
-            try removeCreatedDirectories(journal, roots: roots)
+            do {
+                try removeCreatedDirectories(
+                    journal,
+                    roots: roots,
+                    beforeRemove: beforeDirectoryRemoval,
+                    afterQuarantine: afterDirectoryQuarantine,
+                    afterRemove: afterDirectoryRemoval
+                )
+            } catch {
+                throw DirectoryRemovalFailure()
+            }
             journal.status = .restored
             journal.restoreAttempts = (journal.restoreAttempts ?? []) + [
                 RestoreAttempt(attemptedAt: Date(), result: "restored")
             ]
-            try writeJournal(journal, to: journalURL(for: journal, backupRoot: backupRoot))
+            try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
             try? fileManager.removeItem(at: recoveryDirectory)
         } catch {
             let operationError = error
@@ -1581,13 +1814,17 @@ enum WQPatchTransaction {
                     transactionDirectory: transactionDirectory,
                     roots: roots
                 )
+                if operationError is DirectoryRemovalFailure {
+                    try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
+                    throw WQPatchError.recoveryRequired
+                }
                 journal.status = .applied
                 journal.recoveryDirectoryName = nil
                 for index in journal.records.indices {
                     journal.records[index].recoveryFile = nil
                     journal.records[index].recoveryMode = nil
                 }
-                try writeJournal(journal, to: journalURL(for: journal, backupRoot: backupRoot))
+                try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
                 try? fileManager.removeItem(at: recoveryDirectory)
             } catch {
                 throw WQPatchError.recoveryRequired
@@ -1609,10 +1846,13 @@ enum WQPatchTransaction {
             backupRoot: backupRoot,
             fileManager: fileManager
         ) else { return }
+        guard journal.schemaVersion == schemaVersion, journal.integrityTag != nil else {
+            return
+        }
         journal.restoreAttempts = (journal.restoreAttempts ?? []) + [
             RestoreAttempt(attemptedAt: Date(), result: result)
         ]
-        try writeJournal(journal, to: journalURL(for: journal, backupRoot: backupRoot))
+        try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
     }
 
     static func backupInventory(
@@ -1664,17 +1904,15 @@ enum WQPatchTransaction {
                     }
                     let journal = try readJournal(journalURL)
                     guard journal.projectID == projectID,
-                          journal.transactionID == transactionID,
-                          !journal.records.isEmpty else {
+                          journal.transactionID == transactionID else {
                         throw WQPatchError.recoveryRequired
                     }
                     let bundleIDs = try journalBundleIdentifiers(journal)
-                    try validateJournalRecords(
-                        journal.records,
-                        bundleIDs: bundleIDs,
-                        legacyBundleID: journal.bundleID
-                    )
-                    _ = try directoryTargets(in: journal)
+                    try validateJournalContents(journal, bundleIDs: bundleIDs)
+                    let createdDirectoryTargets = try directoryTargets(in: journal)
+                    let legacyDirectoryOwnershipUnverified = journal.schemaVersion < schemaVersion
+                        && !createdDirectoryTargets.isEmpty
+                    let directoryOperationUnresolved = journal.pendingDirectoryTarget != nil
                     var contents: [[String: Any]] = []
                     for record in journal.records {
                         guard try WQPatchCodec.canonicalRelative(record.relativePath) == record.relativePath,
@@ -1728,12 +1966,20 @@ enum WQPatchTransaction {
                         }
                     }
                     item["integrity"] = "valid"
-                    item["status"] = journal.status.rawValue
+                    item["journalAuthentication"] = journal.schemaVersion == schemaVersion
+                        ? "authenticated"
+                        : "legacy_unverified"
+                    item["status"] = legacyDirectoryOwnershipUnverified || directoryOperationUnresolved
+                        ? "recovery_required"
+                        : journal.status.rawValue
                     if let sourceRuleID = journal.sourceRuleID {
                         item["sourceRuleID"] = sourceRuleID.uuidString
                     }
                     item["bundleID"] = journal.bundleID
                     item["bundleIdentifiers"] = bundleIDs
+                    item["directories"] = try declaredDirectoryTargets(in: journal).map {
+                        ["bundleID": $0.bundleID, "path": $0.relativePath]
+                    }
                     item["createdAt"] = journal.createdAt
                     item["contents"] = contents
                     item["restoreAttempts"] = (journal.restoreAttempts ?? []).map {
@@ -1742,6 +1988,10 @@ enum WQPatchTransaction {
                     item.removeValue(forKey: "error")
                 } catch {
                     item["error"] = error.localizedDescription
+                    if Self.isRecoveryStateError(error) {
+                        item["status"] = WQPatchInstallationState.recoveryRequired.rawValue
+                        item["state"] = WQPatchInstallationState.recoveryRequired.rawValue
+                    }
                 }
                 inventory.append(item)
             }
@@ -1757,45 +2007,16 @@ enum WQPatchTransaction {
         projectID: UUID,
         backupRoot: URL,
         fileManager: FileManager = .default
-    ) -> WQPatchTransactionReceipt? {
-        do {
-            try SecurePatchFileSystem.validateDirectory(backupRoot)
-        } catch {
-            return nil
+    ) throws -> WQPatchTransactionReceipt? {
+        guard fileManager.fileExists(atPath: backupRoot.path) else { return nil }
+        return try SecurePatchFileSystem.withTransactionLock(at: backupRoot) {
+            try validatedActiveReceiptLocked(
+                projectID: projectID,
+                sourceRuleID: nil,
+                backupRoot: backupRoot,
+                fileManager: fileManager
+            )
         }
-        let projectURL = backupRoot.appendingPathComponent(projectID.uuidString, isDirectory: true)
-        do {
-            try SecurePatchFileSystem.validateDirectory(projectURL)
-        } catch {
-            return nil
-        }
-        guard let projectDirectory = try? fileManager.contentsOfDirectory(
-            at: projectURL,
-            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-            options: [.skipsHiddenFiles]
-        ) else { return nil }
-        let active = projectDirectory.compactMap { directory -> (Journal, URL)? in
-            guard let directoryValues = try? directory.resourceValues(
-                forKeys: [.isDirectoryKey, .isSymbolicLinkKey]
-            ), directoryValues.isDirectory == true, directoryValues.isSymbolicLink != true else {
-                return nil
-            }
-            let journalURL = directory.appendingPathComponent(journalName)
-            guard let journal = try? readJournal(journalURL),
-                  journal.projectID == projectID,
-                  journal.transactionID.uuidString == directory.lastPathComponent,
-                  (minimumJournalSchemaVersion...schemaVersion).contains(journal.schemaVersion),
-                  (try? journalBundleIdentifiers(journal)) != nil,
-                  journal.status == .prepared || journal.status == .applying
-                    || journal.status == .applied || journal.status == .restoring else { return nil }
-            return (journal, journalURL)
-        }.sorted { $0.0.createdAt > $1.0.createdAt }.first
-        guard let (journal, url) = active else { return nil }
-        return WQPatchTransactionReceipt(
-            transactionID: journal.transactionID,
-            projectID: journal.projectID,
-            journalURL: url
-        )
     }
 
     static func validatedActiveReceipt(
@@ -1812,6 +2033,18 @@ enum WQPatchTransaction {
                 backupRoot: backupRoot,
                 fileManager: fileManager
             )
+        }
+    }
+
+    private static func isRecoveryStateError(_ error: Error) -> Bool {
+        guard let patchError = error as? WQPatchError else { return false }
+        switch patchError {
+        case .recoveryRequired, .journalKeyMissing, .journalKeyAccessDenied,
+             .journalKeychainFailure, .journalCorrupt, .journalTooLarge,
+             .journalStructureInvalid:
+            return true
+        default:
+            return false
         }
     }
 
@@ -1944,12 +2177,12 @@ enum WQPatchTransaction {
                 candidate = try SecurePatchFileSystem.withTransactionLock(at: backupRoot) {
                     try activeJournal(projectID: project.id, backupRoot: backupRoot, fileManager: fileManager)
                 }
-            } catch WQPatchError.recoveryRequired {
+            } catch {
                 return installationReport(
                     .recoveryRequired,
                     project: project,
                     matchedTargets: 0,
-                    detail: "A transaction journal or its recovery data is corrupt or incomplete."
+                    detail: error.localizedDescription
                 )
             }
             if let candidate {
@@ -1984,6 +2217,45 @@ enum WQPatchTransaction {
                     detail: "The active journal does not match this package and container."
                 )
             }
+            let journalDirectories = try declaredDirectoryTargets(in: journal)
+            let projectDirectories = Set(project.directories.map {
+                TargetPath(bundleID: $0.bundleID, relativePath: $0.relativePath)
+            })
+            if journal.schemaVersion < schemaVersion {
+                let legacyCreatedDirectoryTargets = try directoryTargets(in: journal)
+                if !legacyCreatedDirectoryTargets.isEmpty {
+                    return installationReport(
+                        .recoveryRequired,
+                        project: project,
+                        matchedTargets: 0,
+                        transactionID: journal.transactionID,
+                        detail: "The legacy journal does not authenticate its directory ownership."
+                    )
+                }
+            }
+            if journal.schemaVersion >= 4 {
+                guard Set(journalDirectories) == projectDirectories else {
+                    return installationReport(
+                        .recoveryRequired,
+                        project: project,
+                        matchedTargets: 0,
+                        transactionID: journal.transactionID,
+                        detail: "The active journal directory targets do not match this package."
+                    )
+                }
+            } else if journal.records.isEmpty {
+                let expectedDirectories = Set(try requiredDirectories(for: project))
+                guard !project.directories.isEmpty,
+                      journalDirectories.allSatisfy({ expectedDirectories.contains($0) }) else {
+                    return installationReport(
+                        .recoveryRequired,
+                        project: project,
+                        matchedTargets: 0,
+                        transactionID: journal.transactionID,
+                        detail: "The legacy directory journal does not match this package."
+                    )
+                }
+            }
             let records = Dictionary(uniqueKeysWithValues: journal.records.map { ($0.ruleID, $0) })
             guard project.rules.allSatisfy({ rule in
                 guard let record = records[rule.id] else { return false }
@@ -2007,6 +2279,29 @@ enum WQPatchTransaction {
                 )
             }
 
+            var presentDirectories = 0
+            for directory in project.directories {
+                guard let root = roots[directory.bundleID] else {
+                    throw WQPatchError.recoveryRequired
+                }
+                do {
+                    if try SecurePatchFileSystem.directoryExists(
+                        relativePath: directory.relativePath,
+                        root: root
+                    ) {
+                        presentDirectories += 1
+                    }
+                } catch {
+                    return installationReport(
+                        .recoveryRequired,
+                        project: project,
+                        matchedTargets: 0,
+                        transactionID: journal.transactionID,
+                        detail: "A patch directory target is missing, unsafe, or no longer a directory."
+                    )
+                }
+            }
+            let missingDirectories = project.directories.count - presentDirectories
             var replacements = 0
             var originals = 0
             var modified = 0
@@ -2039,6 +2334,14 @@ enum WQPatchTransaction {
             if modified > 0 {
                 state = .modified
                 detail = "One or more patch targets differ from both the patch and its recorded originals."
+            } else if missingDirectories > 0 {
+                if presentDirectories > 0 || replacements > 0 {
+                    state = .partiallyApplied
+                    detail = "Some patch directory targets are missing."
+                } else {
+                    state = .recoveryRequired
+                    detail = "The active journal says applied, but its directory targets are missing."
+                }
             } else if replacements == project.rules.count {
                 state = .installed
                 detail = "All patch targets match the active transaction."
@@ -2055,7 +2358,7 @@ enum WQPatchTransaction {
             return installationReport(
                 state,
                 project: project,
-                matchedTargets: replacements,
+                matchedTargets: replacements + presentDirectories,
                 transactionID: journal.transactionID,
                 detail: detail
             )
@@ -2263,7 +2566,7 @@ enum WQPatchTransaction {
             "bundleID": project.allBundleIdentifiers.first ?? "",
             "bundleIdentifiers": project.allBundleIdentifiers,
             "matchedTargets": matchedTargets,
-            "totalTargets": project.rules.count
+            "totalTargets": project.rules.count + project.directories.count
         ]
         if let transactionID {
             report["transactionID"] = transactionID.uuidString
@@ -2311,17 +2614,11 @@ enum WQPatchTransaction {
             }
             let journal = try readJournal(journalURL)
             guard journal.projectID == projectID,
-                  journal.transactionID.uuidString == directory.lastPathComponent,
-                  !journal.records.isEmpty else {
+                  journal.transactionID.uuidString == directory.lastPathComponent else {
                 throw WQPatchError.recoveryRequired
             }
             let bundleIDs = try journalBundleIdentifiers(journal)
-            try validateJournalRecords(
-                journal.records,
-                bundleIDs: bundleIDs,
-                legacyBundleID: journal.bundleID
-            )
-            _ = try directoryTargets(in: journal)
+            try validateJournalContents(journal, bundleIDs: bundleIDs)
             for record in journal.records {
                 guard bundleIDs.contains(record.bundleID ?? journal.bundleID),
                       try WQPatchCodec.canonicalRelative(record.relativePath) == record.relativePath,
@@ -2395,8 +2692,11 @@ enum WQPatchTransaction {
             includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
             options: [.skipsHiddenFiles]
         )
-        let requestedTargets = project.rules.map { ($0.bundleID, $0.relativePath) }
-            + project.directories.map { ($0.bundleID, $0.relativePath) }
+        let requestedTargets = project.rules.map {
+            TargetPath(bundleID: $0.bundleID, relativePath: $0.relativePath)
+        } + project.directories.map {
+            TargetPath(bundleID: $0.bundleID, relativePath: $0.relativePath)
+        }
         for projectDirectory in projectDirectories {
             guard let existingProjectID = UUID(uuidString: projectDirectory.lastPathComponent) else { continue }
             let projectValues = try projectDirectory.resourceValues(
@@ -2425,7 +2725,7 @@ enum WQPatchTransaction {
                     throw WQPatchError.recoveryRequired
                 }
                 let journalBundleIDs = try journalBundleIdentifiers(journal)
-                _ = try directoryTargets(in: journal)
+                try validateJournalContents(journal, bundleIDs: journalBundleIDs)
                 switch journal.status {
                 case .prepared, .applying, .applied, .restoring:
                     if journal.projectID == project.id {
@@ -2435,14 +2735,15 @@ enum WQPatchTransaction {
                             throw WQPatchError.projectAlreadyApplied
                         }
                     }
-                    for record in journal.records {
-                        let recordBundleID = record.bundleID ?? journal.bundleID
-                        guard journalBundleIDs.contains(recordBundleID),
-                              try WQPatchCodec.canonicalRelative(record.relativePath) == record.relativePath else {
-                            throw WQPatchError.recoveryRequired
-                        }
-                        for (bundleID, relativePath) in requestedTargets where
-                            bundleID == recordBundleID && pathsOverlap(relativePath, record.relativePath) {
+                    let activeTargets = journal.records.map {
+                        TargetPath(
+                            bundleID: $0.bundleID ?? journal.bundleID,
+                            relativePath: $0.relativePath
+                        )
+                    } + (try declaredDirectoryTargets(in: journal))
+                    for requested in requestedTargets {
+                        for active in activeTargets where requested.bundleID == active.bundleID
+                            && pathsOverlap(requested.relativePath, active.relativePath) {
                             throw WQPatchError.projectAlreadyApplied
                         }
                     }
@@ -2485,11 +2786,23 @@ enum WQPatchTransaction {
     }
 
     private static func rollbackApply(
-        journal: Journal,
+        journal: inout Journal,
         transactionDirectory: URL,
         roots: [String: URL],
         fileManager: FileManager
     ) throws {
+        if let pendingTarget = journal.pendingDirectoryTarget {
+            guard let root = roots[pendingTarget.bundleID] else {
+                throw WQPatchError.recoveryRequired
+            }
+            guard try SecurePatchFileSystem.directoryIdentity(
+                relativePath: pendingTarget.relativePath,
+                root: root
+            ) == nil else {
+                throw WQPatchError.recoveryRequired
+            }
+            journal.pendingDirectoryTarget = nil
+        }
         for record in journal.records.reversed() {
             let root = try root(for: record, journal: journal, roots: roots)
             let current = try SecurePatchFileSystem.readFile(
@@ -2620,7 +2933,7 @@ enum WQPatchTransaction {
                 journal.records[index].recoveryFile = nil
                 journal.records[index].recoveryMode = nil
             }
-            try writeJournal(journal, to: transactionDirectory.appendingPathComponent(journalName))
+            try writeJournal(&journal, to: transactionDirectory.appendingPathComponent(journalName))
             if let recoveryName {
                 try? FileManager.default.removeItem(at: transactionDirectory.appendingPathComponent(recoveryName))
             }
@@ -2681,6 +2994,7 @@ enum WQPatchTransaction {
             guard journal.bundleIdentifiers == nil,
                   journal.containerFingerprints == nil,
                   journal.createdDirectoryTargets == nil,
+                  journal.declaredDirectoryTargets == nil,
                   journal.records.allSatisfy({ $0.bundleID == nil }) else {
                 throw WQPatchError.recoveryRequired
             }
@@ -2695,6 +3009,30 @@ enum WQPatchTransaction {
                   }) else {
                 throw WQPatchError.recoveryRequired
             }
+            if journal.schemaVersion >= 5 {
+                guard journal.declaredDirectoryTargets != nil,
+                      journal.directoryPlan != nil,
+                      journal.createdDirectoryIdentities != nil,
+                      journal.integrityTag != nil else {
+                    throw WQPatchError.recoveryRequired
+                }
+            } else if journal.schemaVersion == 4 {
+                guard journal.declaredDirectoryTargets != nil else {
+                    throw WQPatchError.recoveryRequired
+                }
+            } else {
+                guard journal.declaredDirectoryTargets == nil else {
+                    throw WQPatchError.recoveryRequired
+                }
+            }
+            if journal.schemaVersion < 5 {
+                guard journal.directoryPlan == nil,
+                      journal.createdDirectoryIdentities == nil,
+                      journal.integrityTag == nil,
+                      journal.pendingDirectoryTarget == nil else {
+                    throw WQPatchError.recoveryRequired
+                }
+            }
         }
         if journal.schemaVersion < 3 {
             guard journal.sourceRuleID == nil else { throw WQPatchError.recoveryRequired }
@@ -2706,6 +3044,100 @@ enum WQPatchTransaction {
             }
         }
         return bundleIDs
+    }
+
+    private static func validateJournalContents(
+        _ journal: Journal,
+        bundleIDs: [String]
+    ) throws {
+        if !journal.records.isEmpty {
+            try validateJournalRecords(
+                journal.records,
+                bundleIDs: bundleIDs,
+                legacyBundleID: journal.bundleID
+            )
+        }
+        let declaredTargets = try declaredDirectoryTargets(in: journal)
+        let createdTargets = try directoryTargets(in: journal)
+        if journal.records.isEmpty {
+            guard journal.sourceRuleID == nil, !declaredTargets.isEmpty else {
+                throw WQPatchError.recoveryRequired
+            }
+        }
+
+        let requiredTargets = try requiredDirectoryTargets(
+            records: journal.records,
+            declaredTargets: declaredTargets,
+            legacyBundleID: journal.bundleID
+        )
+        guard createdTargets.allSatisfy({ requiredTargets.contains($0) }) else {
+            throw WQPatchError.recoveryRequired
+        }
+        if journal.schemaVersion == schemaVersion {
+            guard let plan = journal.directoryPlan,
+                  let createdIdentities = journal.createdDirectoryIdentities,
+                  let storedCreatedTargets = journal.createdDirectoryTargets else {
+                throw WQPatchError.recoveryRequired
+            }
+            let planTargets = plan.map {
+                TargetPath(bundleID: $0.bundleID, relativePath: $0.relativePath)
+            }
+            guard Set(planTargets) == requiredTargets,
+                  planTargets.count == Set(planTargets).count else {
+                throw WQPatchError.recoveryRequired
+            }
+            let identityTargets = createdIdentities.map {
+                TargetPath(bundleID: $0.bundleID, relativePath: $0.relativePath)
+            }
+            guard Set(identityTargets) == Set(storedCreatedTargets),
+                  identityTargets.count == Set(identityTargets).count,
+                  storedCreatedTargets.count == Set(storedCreatedTargets).count else {
+                throw WQPatchError.recoveryRequired
+            }
+            for entry in plan {
+                guard bundleIDs.contains(entry.bundleID),
+                      try WQPatchCodec.canonicalRelative(entry.relativePath) == entry.relativePath,
+                      entry.preexistingIdentity.map({ $0.device > 0 && $0.inode > 0 }) ?? true else {
+                    throw WQPatchError.recoveryRequired
+                }
+            }
+            for created in createdIdentities {
+                let target = TargetPath(bundleID: created.bundleID, relativePath: created.relativePath)
+                guard bundleIDs.contains(created.bundleID),
+                      created.identity.device > 0,
+                      created.identity.inode > 0,
+                      let entry = plan.first(where: {
+                          $0.bundleID == created.bundleID && $0.relativePath == created.relativePath
+                      }),
+                      entry.preexistingIdentity == nil,
+                      try WQPatchCodec.canonicalRelative(created.relativePath) == created.relativePath,
+                      planTargets.contains(target) else {
+                    throw WQPatchError.recoveryRequired
+                }
+            }
+            if let pending = journal.pendingDirectoryTarget {
+                guard journal.status == .applying,
+                      bundleIDs.contains(pending.bundleID),
+                      let entry = plan.first(where: {
+                          $0.bundleID == pending.bundleID
+                              && $0.relativePath == pending.relativePath
+                      }),
+                      entry.preexistingIdentity == nil,
+                      !identityTargets.contains(pending),
+                      !storedCreatedTargets.contains(pending),
+                      try WQPatchCodec.canonicalRelative(pending.relativePath) == pending.relativePath else {
+                    throw WQPatchError.recoveryRequired
+                }
+            }
+        }
+        for directory in declaredTargets {
+            for record in journal.records where (record.bundleID ?? journal.bundleID) == directory.bundleID {
+                guard record.relativePath != directory.relativePath,
+                      !directory.relativePath.hasPrefix(record.relativePath + "/") else {
+                    throw WQPatchError.recoveryRequired
+                }
+            }
+        }
     }
 
     private static func validateJournalRecords(
@@ -2731,6 +3163,39 @@ enum WQPatchTransaction {
             }
             targets.append(target)
         }
+    }
+
+    private static func requiredDirectoryTargets(
+        records: [Record],
+        declaredTargets: [TargetPath],
+        legacyBundleID: String
+    ) throws -> Set<TargetPath> {
+        var required = Set<TargetPath>()
+        for target in declaredTargets {
+            let components = try WQPatchCodec.canonicalRelative(target.relativePath)
+                .split(separator: "/")
+                .map(String.init)
+            for count in 1...components.count {
+                required.insert(TargetPath(
+                    bundleID: target.bundleID,
+                    relativePath: components.prefix(count).joined(separator: "/")
+                ))
+            }
+        }
+        for record in records {
+            let components = try WQPatchCodec.canonicalRelative(record.relativePath)
+                .split(separator: "/")
+                .map(String.init)
+            if components.count > 1 {
+                for count in 1..<components.count {
+                    required.insert(TargetPath(
+                        bundleID: record.bundleID ?? legacyBundleID,
+                        relativePath: components.prefix(count).joined(separator: "/")
+                    ))
+                }
+            }
+        }
+        return required
     }
 
     private static func rootsForJournal(
@@ -2783,23 +3248,99 @@ enum WQPatchTransaction {
         return targets
     }
 
+    private static func declaredDirectoryTargets(in journal: Journal) throws -> [TargetPath] {
+        let bundleIDs = try journalBundleIdentifiers(journal)
+        let targets: [TargetPath]
+        if let storedTargets = journal.declaredDirectoryTargets {
+            targets = storedTargets
+        } else if journal.records.isEmpty {
+            targets = try directoryTargets(in: journal)
+        } else {
+            targets = []
+        }
+        var uniqueTargets = Set<TargetPath>()
+        for target in targets {
+            guard bundleIDs.contains(target.bundleID),
+                  try WQPatchCodec.canonicalRelative(target.relativePath) == target.relativePath,
+                  uniqueTargets.insert(target).inserted else {
+                throw WQPatchError.recoveryRequired
+            }
+        }
+        return targets
+    }
+
     private static func removeCreatedDirectories(
         _ journal: Journal,
-        roots: [String: URL]
+        roots: [String: URL],
+        beforeRemove: ((Int) throws -> Void)? = nil,
+        afterQuarantine: ((Int) throws -> Void)? = nil,
+        afterRemove: ((Int) throws -> Void)? = nil
     ) throws {
-        let targets = try directoryTargets(in: journal)
+        if journal.schemaVersion != schemaVersion || journal.integrityTag == nil {
+            let legacyCreatedDirectoryTargets = try directoryTargets(in: journal)
+            guard legacyCreatedDirectoryTargets.isEmpty else {
+                throw WQPatchError.recoveryRequired
+            }
+            return
+        }
+        try verifyDirectoryPlan(journal, roots: roots, allowRemovedOwned: true)
+        let ownedDirectories = journal.createdDirectoryIdentities ?? []
+        var removedIndex = 0
         for bundleID in try journalBundleIdentifiers(journal).reversed() {
             guard let root = roots[bundleID] else { throw WQPatchError.recoveryRequired }
-            let paths = targets
+            let entries = ownedDirectories
                 .filter { $0.bundleID == bundleID }
-                .map(\.relativePath)
+                .map { ($0.relativePath, $0.identity) }
                 .sorted {
-                    let leftDepth = $0.filter { $0 == "/" }.count
-                    let rightDepth = $1.filter { $0 == "/" }.count
-                    return leftDepth == rightDepth ? $0 > $1 : leftDepth > rightDepth
+                    let leftDepth = $0.0.filter { $0 == "/" }.count
+                    let rightDepth = $1.0.filter { $0 == "/" }.count
+                    return leftDepth == rightDepth ? $0.0 > $1.0 : leftDepth > rightDepth
                 }
-            if !paths.isEmpty {
-                try SecurePatchFileSystem.removeEmptyDirectories(paths, root: root)
+            if !entries.isEmpty {
+                try SecurePatchFileSystem.removeEmptyDirectories(
+                    entries,
+                    root: root,
+                    beforeRemove: { _ in
+                        try beforeRemove?(removedIndex)
+                    },
+                    afterQuarantine: { _ in
+                        try afterQuarantine?(removedIndex)
+                    },
+                    afterRemove: { _ in
+                        try afterRemove?(removedIndex)
+                        removedIndex += 1
+                    }
+                )
+            }
+        }
+    }
+
+    private static func verifyDirectoryPlan(
+        _ journal: Journal,
+        roots: [String: URL],
+        allowRemovedOwned: Bool
+    ) throws {
+        guard let plan = journal.directoryPlan,
+              let owned = journal.createdDirectoryIdentities else {
+            throw WQPatchError.recoveryRequired
+        }
+        let ownedByTarget = Dictionary(uniqueKeysWithValues: owned.map {
+            (TargetPath(bundleID: $0.bundleID, relativePath: $0.relativePath), $0.identity)
+        })
+        for entry in plan {
+            guard let root = roots[entry.bundleID] else { throw WQPatchError.recoveryRequired }
+            let target = TargetPath(bundleID: entry.bundleID, relativePath: entry.relativePath)
+            let current = try SecurePatchFileSystem.directoryIdentity(
+                relativePath: entry.relativePath,
+                root: root
+            )
+            if let priorIdentity = entry.preexistingIdentity {
+                guard current == priorIdentity else { throw WQPatchError.recoveryRequired }
+            } else if let createdIdentity = ownedByTarget[target] {
+                if current == nil && allowRemovedOwned { continue }
+                guard current == createdIdentity else { throw WQPatchError.recoveryRequired }
+            } else {
+                guard current == nil else { throw WQPatchError.recoveryRequired }
             }
         }
     }
@@ -2847,11 +3388,23 @@ enum WQPatchTransaction {
             .appendingPathComponent(journalName)
     }
 
-    private static func writeJournal(_ journal: Journal, to url: URL) throws {
+    private static func writeJournal(_ journal: inout Journal, to url: URL) throws {
+        try validateJournalEntryCounts(journal)
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
+        let unsignedData = try encoder.encode(journal)
+        guard unsignedData.count <= maximumJournalBytes else {
+            throw WQPatchError.journalTooLarge
+        }
+        if journal.schemaVersion == schemaVersion {
+            journal.integrityTag = try journalIntegrityTag(for: journal, key: readJournalIntegrityKey())
+        }
+        let data = try encoder.encode(journal)
+        guard data.count <= maximumJournalBytes else {
+            throw WQPatchError.journalTooLarge
+        }
         try SecurePatchFileSystem.writeSupportFile(
-            encoder.encode(journal),
+            data,
             name: url.lastPathComponent,
             directory: url.deletingLastPathComponent(),
             mode: 0o600
@@ -2859,13 +3412,132 @@ enum WQPatchTransaction {
     }
 
     private static func readJournal(_ url: URL) throws -> Journal {
-        try PropertyListDecoder().decode(
-            Journal.self,
-            from: SecurePatchFileSystem.readSupportFile(
-                name: url.lastPathComponent,
-                directory: url.deletingLastPathComponent()
-            ).data
+        let data = try SecurePatchFileSystem.readSupportFile(
+            name: url.lastPathComponent,
+            directory: url.deletingLastPathComponent(),
+            maximumBytes: maximumJournalBytes
+        ).data
+        try validateJournalDataEnvelope(data)
+        let journal: Journal
+        do {
+            journal = try PropertyListDecoder().decode(Journal.self, from: data)
+        } catch {
+            throw WQPatchError.journalCorrupt
+        }
+        try validateJournalEntryCounts(journal)
+        if journal.schemaVersion == schemaVersion {
+            guard let storedTag = journal.integrityTag,
+                  storedTag.count == 32,
+                  try isValidJournalIntegrityTag(storedTag, for: journal) else {
+                throw WQPatchError.journalCorrupt
+            }
+        } else if journal.schemaVersion > schemaVersion {
+            throw WQPatchError.journalStructureInvalid
+        }
+        return journal
+    }
+
+    private static var journalIntegrityKeychainService: String {
+#if WQPATCH_TESTING
+        return "\(journalIntegrityService).Tests"
+#else
+        return journalIntegrityService
+#endif
+    }
+
+    private static func readJournalIntegrityKey() throws -> Data {
+#if WQPATCH_TESTING
+        if let testJournalKeyStore {
+            return try testJournalKeyStore.readKey()
+        }
+        if let testJournalIntegrityKey {
+            return testJournalIntegrityKey
+        }
+#endif
+        return try KeychainWQPatchJournalKeyStore(
+            service: journalIntegrityKeychainService
+        ).readKey()
+    }
+
+    private static func ensureJournalIntegrityKeyExists() throws {
+#if WQPATCH_TESTING
+        if let testJournalKeyStore {
+            _ = try testJournalKeyStore.createKeyIfAbsent()
+            return
+        }
+        if testJournalIntegrityKey != nil { return }
+#endif
+        _ = try KeychainWQPatchJournalKeyStore(
+            service: journalIntegrityKeychainService
+        ).createKeyIfAbsent()
+    }
+
+    private static func journalIntegrityPayload(_ journal: Journal) throws -> Data {
+        var unsignedJournal = journal
+        unsignedJournal.integrityTag = nil
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return try encoder.encode(unsignedJournal)
+    }
+
+    private static func journalIntegrityTag(for journal: Journal, key: Data) throws -> Data {
+        let payload = try journalIntegrityPayload(journal)
+        return Data(HMAC<SHA256>.authenticationCode(
+            for: payload,
+            using: SymmetricKey(data: key)
+        ))
+    }
+
+    private static func isValidJournalIntegrityTag(
+        _ tag: Data,
+        for journal: Journal
+    ) throws -> Bool {
+        let key = try readJournalIntegrityKey()
+        let payload = try journalIntegrityPayload(journal)
+        return HMAC<SHA256>.isValidAuthenticationCode(
+            tag,
+            authenticating: payload,
+            using: SymmetricKey(data: key)
         )
+    }
+
+    private static func validateJournalDataEnvelope(_ data: Data) throws {
+        guard data.count <= maximumJournalBytes else {
+            throw WQPatchError.journalTooLarge
+        }
+        guard data.count >= 40 else { throw WQPatchError.journalCorrupt }
+        guard data.starts(with: Data("bplist00".utf8)) else {
+            return
+        }
+        let objectCount: UInt64 = data.withUnsafeBytes { bytes in
+            let start = bytes.count - 32 + 8
+            var value: UInt64 = 0
+            for index in start..<(start + 8) {
+                value = (value << 8) | UInt64(bytes[index])
+            }
+            return value
+        }
+        guard objectCount > 0, objectCount <= 1_000_000 else {
+            throw WQPatchError.journalStructureInvalid
+        }
+    }
+
+    private static func validateJournalEntryCounts(_ journal: Journal) throws {
+        let counts = [
+            journal.records.count,
+            journal.createdDirectories.count,
+            journal.restoreAttempts?.count ?? 0,
+            journal.bundleIdentifiers?.count ?? 0,
+            journal.containerFingerprints?.count ?? 0,
+            journal.createdDirectoryTargets?.count ?? 0,
+            journal.declaredDirectoryTargets?.count ?? 0,
+            journal.directoryPlan?.count ?? 0,
+            journal.createdDirectoryIdentities?.count ?? 0
+        ]
+        guard counts.allSatisfy({ $0 <= maximumJournalEntries }),
+              counts.reduce(0, +) <= maximumJournalEntries * 4 else {
+            throw WQPatchError.journalStructureInvalid
+        }
     }
 
     private static func writeSupportFile(_ data: Data, name: String, directory: URL, mode: UInt16) throws {
@@ -3175,7 +3847,11 @@ private enum SecurePatchFileSystem {
         }
     }
 
-    static func readSupportFile(name: String, directory: URL) throws -> FileSnapshot {
+    static func readSupportFile(
+        name: String,
+        directory: URL,
+        maximumBytes: Int? = nil
+    ) throws -> FileSnapshot {
         guard isSafeSupportName(name) else { throw WQPatchError.recoveryRequired }
         let directoryFD = open(directory.path, directoryFlags)
         guard directoryFD >= 0 else { throw WQPatchError.recoveryRequired }
@@ -3193,10 +3869,15 @@ private enum SecurePatchFileSystem {
         var opened = stat()
         guard fstat(fd, &opened) == 0,
               opened.st_dev == info.st_dev,
-              opened.st_ino == info.st_ino else {
+              opened.st_ino == info.st_ino,
+              opened.st_size >= 0,
+              maximumBytes.map({ opened.st_size <= off_t($0) }) ?? true else {
+            if maximumBytes != nil && opened.st_size > off_t(maximumBytes ?? 0) {
+                throw WQPatchError.journalTooLarge
+            }
             throw WQPatchError.recoveryRequired
         }
-        let data = try readAll(fd)
+        let data = try readAll(fd, maximumBytes: maximumBytes)
         var after = stat()
         guard fstat(fd, &after) == 0,
               after.st_dev == opened.st_dev,
@@ -3248,6 +3929,79 @@ private enum SecurePatchFileSystem {
         }
     }
 
+    static func directoryIdentity(
+        relativePath: String,
+        root: URL
+    ) throws -> WQPatchDirectoryIdentity? {
+        let path = try WQPatchCodec.canonicalRelative(relativePath)
+        guard try missingDirectories([path], root: root).isEmpty else { return nil }
+        return try withParent(path, root: root, createParents: false) { parent, leaf in
+            var listed = stat()
+            let listedStatus = leaf.withCString {
+                fstatat(parent, $0, &listed, AT_SYMLINK_NOFOLLOW)
+            }
+            if listedStatus != 0 {
+                if errno == ENOENT { return nil }
+                throw WQPatchError.unsafePath
+            }
+            guard listed.st_mode & mode_t(S_IFMT) != mode_t(S_IFLNK) else {
+                throw WQPatchError.symbolicLinkUnsupported
+            }
+            guard listed.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else {
+                throw WQPatchError.unsafePath
+            }
+            let fd = leaf.withCString { openat(parent, $0, directoryFlags) }
+            guard fd >= 0 else {
+                throw errno == ELOOP ? WQPatchError.symbolicLinkUnsupported : WQPatchError.unsafePath
+            }
+            defer { close(fd) }
+            var opened = stat()
+            guard fstat(fd, &opened) == 0,
+                  opened.st_dev == listed.st_dev,
+                  opened.st_ino == listed.st_ino else {
+                throw WQPatchError.targetModified
+            }
+            return WQPatchDirectoryIdentity(
+                device: UInt64(opened.st_dev),
+                inode: UInt64(opened.st_ino)
+            )
+        }
+    }
+
+    static func createDirectory(
+        relativePath: String,
+        root: URL,
+        afterMkdir: (() throws -> Void)? = nil
+    ) throws -> WQPatchDirectoryIdentity {
+        let path = try WQPatchCodec.canonicalRelative(relativePath)
+        return try withParent(path, root: root, createParents: false) { parent, leaf in
+            let made = leaf.withCString { mkdirat(parent, $0, 0o700) }
+            guard made == 0 else {
+                if errno == EEXIST { throw WQPatchError.targetModified }
+                throw WQPatchError.applyFailed
+            }
+            try afterMkdir?()
+            let fd = leaf.withCString { openat(parent, $0, directoryFlags) }
+            guard fd >= 0 else {
+                throw errno == ELOOP ? WQPatchError.symbolicLinkUnsupported : WQPatchError.recoveryRequired
+            }
+            defer { close(fd) }
+            var info = stat()
+            guard fstat(fd, &info) == 0,
+                  info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else {
+                throw WQPatchError.recoveryRequired
+            }
+            return WQPatchDirectoryIdentity(
+                device: UInt64(info.st_dev),
+                inode: UInt64(info.st_ino)
+            )
+        }
+    }
+
+    static func directoryExists(relativePath: String, root: URL) throws -> Bool {
+        try missingDirectories([relativePath], root: root).isEmpty
+    }
+
     static func validateWritableParents(for paths: [String], root: URL) throws {
         for rawPath in paths {
             let path = try WQPatchCodec.canonicalRelative(rawPath)
@@ -3289,57 +4043,312 @@ private enum SecurePatchFileSystem {
         }
     }
 
-    static func removeEmptyDirectories(_ paths: [String], root: URL) throws {
-        for path in paths.reversed() {
-            let components = try WQPatchCodec.canonicalRelative(path).split(separator: "/").map(String.init)
-            guard !components.isEmpty else { continue }
-            let parentPath = components.dropLast().joined(separator: "/")
-            let parentFD: Int32
-            if parentPath.isEmpty {
-                parentFD = open(root.path, directoryFlags)
-            } else {
-                parentFD = try openDirectory(parentPath, root: root)
+    static func removeEmptyDirectories(
+        _ entries: [(path: String, identity: WQPatchDirectoryIdentity)],
+        root: URL,
+        beforeRemove: ((Int) throws -> Void)? = nil,
+        afterQuarantine: ((Int) throws -> Void)? = nil,
+        afterRemove: ((Int) throws -> Void)? = nil
+    ) throws {
+        let canonicalEntries = try entries.map {
+            (path: try WQPatchCodec.canonicalRelative($0.path), identity: $0.identity)
+        }
+        let canonicalPaths = canonicalEntries.map(\.path)
+        let pathSet = Set(canonicalPaths)
+        guard pathSet.count == canonicalPaths.count else { throw WQPatchError.recoveryRequired }
+        let identities = Dictionary(uniqueKeysWithValues: canonicalEntries.map {
+            ($0.path, $0.identity)
+        })
+
+        for path in canonicalPaths {
+            guard let expectedIdentity = identities[path],
+                  let currentIdentity = try directoryIdentity(relativePath: path, root: root) else {
+                continue
             }
+            guard currentIdentity == expectedIdentity else {
+                throw WQPatchError.recoveryRequired
+            }
+            let prefix = path + "/"
+            let allowedChildren = Set(canonicalPaths.compactMap { candidate -> String? in
+                guard candidate.hasPrefix(prefix) else { return nil }
+                let suffix = String(candidate.dropFirst(prefix.count))
+                return suffix.contains("/") ? nil : suffix
+            })
+            for name in try directoryEntryNames(
+                path,
+                root: root,
+                expectedIdentity: expectedIdentity
+            ) {
+                let childPath = "\(path)/\(name)"
+                if let quarantinedChild = canonicalEntries.first(where: { candidate in
+                    guard candidate.path.hasPrefix(prefix) else { return false }
+                    let suffix = String(candidate.path.dropFirst(prefix.count))
+                    return !suffix.contains("/")
+                        && quarantineName(for: candidate.identity) == name
+                }) {
+                    guard try directoryIdentity(
+                        relativePath: childPath,
+                        root: root
+                    ) == quarantinedChild.identity else {
+                        throw WQPatchError.recoveryRequired
+                    }
+                    continue
+                }
+                guard allowedChildren.contains(name),
+                      pathSet.contains(childPath),
+                      let expectedChildIdentity = identities[childPath],
+                      try directoryIdentity(relativePath: childPath, root: root) == expectedChildIdentity else {
+                    throw WQPatchError.targetModified
+                }
+            }
+        }
+
+        var removedIndex = 0
+        for entry in canonicalEntries {
+            let path = entry.path
+            let components = path.split(separator: "/").map(String.init)
+            let parentPath = components.dropLast().joined(separator: "/")
+            let leaf = components.last!
+            let parentFD = parentPath.isEmpty
+                ? open(root.path, directoryFlags)
+                : try openDirectory(parentPath, root: root)
             guard parentFD >= 0 else {
                 if errno == ENOENT { continue }
                 throw errno == ELOOP ? WQPatchError.symbolicLinkUnsupported : WQPatchError.unsafePath
             }
             defer { close(parentFD) }
-            let childFD = components.last!.withCString { openat(parentFD, $0, directoryFlags) }
-            guard childFD >= 0 else {
-                if errno == ENOENT { continue }
-                throw errno == ELOOP ? WQPatchError.symbolicLinkUnsupported : WQPatchError.unsafePath
+            let quarantineName = quarantineName(for: entry.identity)
+            let currentIdentity = try directoryIdentity(relativePath: path, root: root)
+            var quarantinedInfo = stat()
+            let quarantineStatus = quarantineName.withCString {
+                fstatat(parentFD, $0, &quarantinedInfo, AT_SYMLINK_NOFOLLOW)
             }
-            defer { close(childFD) }
-            var names = [String]()
-            let duplicateFD = dup(childFD)
-            guard duplicateFD >= 0, let directory = fdopendir(duplicateFD) else {
-                if duplicateFD >= 0 { close(duplicateFD) }
-                throw WQPatchError.applyFailed
-            }
-            var readFailed = false
-            while true {
-                errno = 0
-                guard let entry = readdir(directory) else {
-                    readFailed = errno != 0
-                    break
+            if quarantineStatus == 0 {
+                guard currentIdentity == nil,
+                      quarantinedInfo.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR),
+                      UInt64(quarantinedInfo.st_dev) == entry.identity.device,
+                      UInt64(quarantinedInfo.st_ino) == entry.identity.inode else {
+                    throw WQPatchError.recoveryRequired
                 }
-                let name = withUnsafePointer(to: &entry.pointee.d_name) {
-                    $0.withMemoryRebound(to: CChar.self, capacity: Int(NAME_MAX) + 1) {
-                        String(cString: $0)
+                let quarantineFD = quarantineName.withCString {
+                    openat(parentFD, $0, directoryFlags)
+                }
+                guard quarantineFD >= 0 else { throw WQPatchError.recoveryRequired }
+                let names: [String]
+                do {
+                    names = try directoryEntryNames(
+                        directoryFD: quarantineFD,
+                        expectedIdentity: entry.identity
+                    )
+                } catch {
+                    close(quarantineFD)
+                    throw error
+                }
+                close(quarantineFD)
+                guard names.isEmpty else {
+                    guard restoreQuarantinedDirectory(
+                        quarantineName,
+                        as: leaf,
+                        parentFD: parentFD
+                    ) else {
+                        throw WQPatchError.recoveryRequired
                     }
+                    throw WQPatchError.targetModified
                 }
-                if name != "." && name != ".." { names.append(name) }
+                let removed = quarantineName.withCString {
+                    unlinkat(parentFD, $0, AT_REMOVEDIR)
+                }
+                guard removed == 0 else {
+                    let removeError = errno
+                    if removeError == ENOTEMPTY,
+                       restoreQuarantinedDirectory(
+                           quarantineName,
+                           as: leaf,
+                           parentFD: parentFD
+                       ) {
+                        throw WQPatchError.targetModified
+                    }
+                    throw WQPatchError.recoveryRequired
+                }
+                try afterRemove?(removedIndex)
+                removedIndex += 1
+                continue
             }
-            closedir(directory)
-            guard !readFailed else { throw WQPatchError.applyFailed }
-            if names.isEmpty {
-                let result = components.last!.withCString { unlinkat(parentFD, $0, AT_REMOVEDIR) }
-                guard result == 0 || errno == ENOENT else {
-                    throw errno == ELOOP ? WQPatchError.symbolicLinkUnsupported : WQPatchError.targetModified
+            guard errno == ENOENT else { throw WQPatchError.recoveryRequired }
+            guard let currentIdentity else { continue }
+            guard currentIdentity == entry.identity else {
+                throw WQPatchError.recoveryRequired
+            }
+            guard try directoryEntryNames(
+                path,
+                root: root,
+                expectedIdentity: entry.identity
+            ).isEmpty else {
+                throw WQPatchError.targetModified
+            }
+            var listed = stat()
+            let listedStatus = leaf.withCString {
+                fstatat(parentFD, $0, &listed, AT_SYMLINK_NOFOLLOW)
+            }
+            if listedStatus != 0 {
+                if errno == ENOENT { continue }
+                throw WQPatchError.unsafePath
+            }
+            guard listed.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR),
+                  UInt64(listed.st_dev) == entry.identity.device,
+                  UInt64(listed.st_ino) == entry.identity.inode else {
+                throw WQPatchError.recoveryRequired
+            }
+            try beforeRemove?(removedIndex)
+            let quarantined = leaf.withCString { leafName in
+                quarantineName.withCString { quarantine in
+                    renameatx_np(parentFD, leafName, parentFD, quarantine, RENAME_EXCL)
                 }
+            }
+            guard quarantined == 0 else {
+                if errno == ENOENT { continue }
+                throw errno == ELOOP ? WQPatchError.symbolicLinkUnsupported : WQPatchError.targetModified
+            }
+            try afterQuarantine?(removedIndex)
+            var movedInfo = stat()
+            let movedStatus = quarantineName.withCString {
+                fstatat(parentFD, $0, &movedInfo, AT_SYMLINK_NOFOLLOW)
+            }
+            guard movedStatus == 0,
+                  movedInfo.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR),
+                  UInt64(movedInfo.st_dev) == entry.identity.device,
+                  UInt64(movedInfo.st_ino) == entry.identity.inode else {
+                guard restoreQuarantinedDirectory(
+                    quarantineName,
+                    as: leaf,
+                    parentFD: parentFD
+                ) else {
+                    throw WQPatchError.recoveryRequired
+                }
+                throw WQPatchError.recoveryRequired
+            }
+            let quarantineFD = quarantineName.withCString {
+                openat(parentFD, $0, directoryFlags)
+            }
+            guard quarantineFD >= 0 else {
+                guard restoreQuarantinedDirectory(
+                    quarantineName,
+                    as: leaf,
+                    parentFD: parentFD
+                ) else {
+                    throw WQPatchError.recoveryRequired
+                }
+                throw WQPatchError.recoveryRequired
+            }
+            let names: [String]
+            do {
+                names = try directoryEntryNames(
+                    directoryFD: quarantineFD,
+                    expectedIdentity: entry.identity
+                )
+            } catch {
+                close(quarantineFD)
+                guard restoreQuarantinedDirectory(
+                    quarantineName,
+                    as: leaf,
+                    parentFD: parentFD
+                ) else {
+                    throw WQPatchError.recoveryRequired
+                }
+                throw error
+            }
+            close(quarantineFD)
+            guard names.isEmpty else {
+                guard restoreQuarantinedDirectory(
+                    quarantineName,
+                    as: leaf,
+                    parentFD: parentFD
+                ) else {
+                    throw WQPatchError.recoveryRequired
+                }
+                throw WQPatchError.targetModified
+            }
+            let removed = quarantineName.withCString {
+                unlinkat(parentFD, $0, AT_REMOVEDIR)
+            }
+            guard removed == 0 else {
+                let removeError = errno
+                guard restoreQuarantinedDirectory(
+                    quarantineName,
+                    as: leaf,
+                    parentFD: parentFD
+                ) else {
+                    throw WQPatchError.recoveryRequired
+                }
+                if removeError == ENOENT { continue }
+                throw removeError == ENOTEMPTY
+                    ? WQPatchError.targetModified
+                    : WQPatchError.recoveryRequired
+            }
+            try afterRemove?(removedIndex)
+            removedIndex += 1
+        }
+    }
+
+    private static func directoryEntryNames(
+        _ relativePath: String,
+        root: URL,
+        expectedIdentity: WQPatchDirectoryIdentity
+    ) throws -> [String] {
+        let directoryFD = try openDirectory(relativePath, root: root)
+        defer { close(directoryFD) }
+        return try directoryEntryNames(
+            directoryFD: directoryFD,
+            expectedIdentity: expectedIdentity
+        )
+    }
+
+    private static func directoryEntryNames(
+        directoryFD: Int32,
+        expectedIdentity: WQPatchDirectoryIdentity
+    ) throws -> [String] {
+        var info = stat()
+        guard fstat(directoryFD, &info) == 0,
+              UInt64(info.st_dev) == expectedIdentity.device,
+              UInt64(info.st_ino) == expectedIdentity.inode else {
+            throw WQPatchError.recoveryRequired
+        }
+        let duplicateFD = dup(directoryFD)
+        guard duplicateFD >= 0, let directory = fdopendir(duplicateFD) else {
+            if duplicateFD >= 0 { close(duplicateFD) }
+            throw WQPatchError.applyFailed
+        }
+        defer { closedir(directory) }
+        var names: [String] = []
+        while true {
+            errno = 0
+            guard let entry = readdir(directory) else {
+                if errno != 0 { throw WQPatchError.applyFailed }
+                return names
+            }
+            let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(NAME_MAX) + 1) {
+                    String(cString: $0)
+                }
+            }
+            if name != "." && name != ".." { names.append(name) }
+        }
+    }
+
+    private static func restoreQuarantinedDirectory(
+        _ quarantineName: String,
+        as originalName: String,
+        parentFD: Int32
+    ) -> Bool {
+        quarantineName.withCString { quarantine in
+            originalName.withCString { original in
+                renameatx_np(parentFD, quarantine, parentFD, original, RENAME_EXCL) == 0
             }
         }
+    }
+
+    private static func quarantineName(for identity: WQPatchDirectoryIdentity) -> String {
+        ".wqpatch-remove-\(identity.device)-\(identity.inode)"
     }
 
     private static func openDirectory(_ relativePath: String, root: URL) throws -> Int32 {
@@ -3442,7 +4451,7 @@ private enum SecurePatchFileSystem {
         }
     }
 
-    private static func readAll(_ fd: Int32) throws -> Data {
+    private static func readAll(_ fd: Int32, maximumBytes: Int? = nil) throws -> Data {
         var result = Data()
         var buffer = [UInt8](repeating: 0, count: 64 * 1_024)
         while true {
@@ -3454,6 +4463,12 @@ private enum SecurePatchFileSystem {
             if count < 0 {
                 if errno == EINTR { continue }
                 throw WQPatchError.applyFailed
+            }
+            if let maximumBytes {
+                guard count <= maximumBytes,
+                      result.count <= maximumBytes - count else {
+                    throw WQPatchError.journalTooLarge
+                }
             }
             result.append(contentsOf: buffer[0..<count])
         }

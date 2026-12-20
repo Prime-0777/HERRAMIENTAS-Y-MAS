@@ -286,37 +286,92 @@ class DeclaredTypeTests(unittest.TestCase):
         self.assertIn("savedReceipt == receipt", installer)
         self.assertIn("installedDescriptor", installer)
 
-    def test_apple_workflow_tests_before_build_and_only_uploads_configured_ipa(self):
+    def test_apple_workflow_runs_clean_checkout_validation_without_distribution(self):
         workflow = (ROOT / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
         self.assertIn("runs-on: macos-15", workflow)
         self.assertIn('DEVELOPER_DIR="$(xcode-select -p)"', workflow)
         self.assertIn("not a full Xcode installation", workflow)
         self.assertNotIn("/Applications/Xcode.app", workflow)
-        self.assertEqual(workflow.count("bash tests/run_all_tests.sh 2>&1"), 1)
-        self.assertLess(
-            workflow.index("Run Apple and portable regression suites"),
-            workflow.index("Compile and validate without an IPA"),
+        self.assertEqual(workflow.count("bash tests/run_all_tests.sh"), 1)
+        ordered_steps = (
+            "Checkout clean source",
+            "Verify clean-checkout dependencies",
+            "Run Python tests",
+            "Run browser UI regressions",
+            "Run Apple regression suites",
+            "Compile and run strict WQPatch Swift tests",
+            "Compile wallpaper ZIP dependency",
+            "Compile and run WallpaperLab tests",
+            "Build and verify iOS app without an IPA",
+            "Verify built app",
         )
-        self.assertLess(
-            workflow.index("Run Apple and portable regression suites"),
-            workflow.index("Build and package signed IPA"),
-        )
+        positions = [workflow.index(step) for step in ordered_steps]
+        self.assertEqual(positions, sorted(positions))
         self.assertIn('WQ_VALIDATE_ONLY: "1"', workflow)
-        self.assertIn("IOS_CERTIFICATE_P12_BASE64", workflow)
-        self.assertIn("IOS_CERTIFICATE_PASSWORD", workflow)
-        self.assertIn("IOS_PROVISIONING_PROFILE_BASE64", workflow)
-        self.assertIn("WQ_CODESIGN_IDENTITY", workflow)
-        self.assertIn("WQ_PROVISIONING_PROFILE_PATH", workflow)
-        self.assertIn("WQ_SIGNING_CERTIFICATE_PATH", workflow)
-        self.assertIn("if: success() && steps.signing.outputs.enabled == 'true'", workflow)
-        self.assertIn("include-hidden-files: true", workflow)
-        self.assertIn(".work/tests/**", workflow)
-        self.assertIn(".work/build/**", workflow)
-        self.assertIn("!.work/build/WQFiles.ipa", workflow)
-        self.assertIn("name: WQ-Files-3105-IPA", workflow)
+        self.assertIn("actions/setup-python@v5", workflow)
+        self.assertIn('python-version: "3.12"', workflow)
+        self.assertIn("WQ_VALIDATION_APP_PATH: \".work/build/WQFiles.app\"", workflow)
+        for forbidden in (
+            "IOS_CERTIFICATE_P12_BASE64",
+            "IOS_PROVISIONING_PROFILE_BASE64",
+            "WQ_CODESIGN_IDENTITY",
+            "WQ_PROVISIONING_PROFILE_PATH",
+            "actions/upload-artifact",
+            "WQ-Files-3105-IPA",
+            "codesign",
+        ):
+            self.assertNotIn(forbidden, workflow)
+        for required in (
+            "WQWallpaperLabManager.swift",
+            "WallpaperLabModels.swift",
+            "WallpaperLabService.swift",
+            "WallpaperInstaller.swift",
+            "exploit/wallpaper_zip.c",
+            "exploit/wallpaper_zip.h",
+            "tests/WallpaperLabTests.swift",
+            "wallpaper_zip_extract_entry",
+            "WQFiles-Swift.h",
+        ):
+            self.assertIn(required, workflow)
+        self.assertIn("pull_request:", workflow)
         build = (ROOT / "build.sh").read_text(encoding="utf-8")
         self.assertIn("scripts/prepare_signing_entitlements.py", build)
         self.assertIn("WQ_SIGNING_CERTIFICATE_PATH", build)
+
+    def test_clean_checkout_has_required_wallpaper_sources_and_separate_tests(self):
+        app_sources = (
+            "WQWallpaperLabManager.swift",
+            "WallpaperLabModels.swift",
+            "WallpaperLabService.swift",
+            "WallpaperInstaller.swift",
+            "SecureZIPArchive.swift",
+            "exploit/wallpaper_zip.c",
+        )
+        build = (ROOT / "build.sh").read_text(encoding="utf-8")
+        runner = (ROOT / "tests" / "run_all_tests.sh").read_text(encoding="utf-8")
+        for source in app_sources:
+            path = ROOT / source
+            with self.subTest(source=source):
+                self.assertTrue(path.is_file())
+                self.assertGreater(path.stat().st_size, 0)
+                self.assertIn(source, build)
+                self.assertIn(source, runner)
+
+        c_header_path = ROOT / "exploit" / "wallpaper_zip.h"
+        self.assertTrue(c_header_path.is_file())
+        self.assertGreater(c_header_path.stat().st_size, 0)
+        wallpaper_tests = ROOT / "tests" / "WallpaperLabTests.swift"
+        self.assertTrue(wallpaper_tests.is_file())
+        self.assertGreater(wallpaper_tests.stat().st_size, 0)
+        self.assertIn("tests/WallpaperLabTests.swift", runner)
+        self.assertNotIn("tests/WallpaperLabTests.swift", build)
+        archive = (ROOT / "SecureZIPArchive.swift").read_text(encoding="utf-8")
+        c_source = (ROOT / "exploit" / "wallpaper_zip.c").read_text(encoding="utf-8")
+        c_header = (ROOT / "exploit" / "wallpaper_zip.h").read_text(encoding="utf-8")
+        self.assertIn('@_silgen_name("wallpaper_zip_extract_entry")', archive)
+        self.assertIn('#include "wallpaper_zip.h"', c_source)
+        self.assertIn("int wallpaper_zip_extract_entry(", c_source)
+        self.assertIn("int wallpaper_zip_extract_entry(", c_header)
 
     def test_application_build_includes_integrated_swift_and_c_sources(self):
         build = (ROOT / "build.sh").read_text(encoding="utf-8")
@@ -339,7 +394,7 @@ class DeclaredTypeTests(unittest.TestCase):
     def test_3105pass_requires_the_real_protected_3105_codec(self):
         patch = (ROOT / "WQPatch.swift").read_text(encoding="utf-8")
         self.assertIn("validateImportExtension", patch)
-        self.assertIn("extension == \"3105pass\"", patch)
+        self.assertIn("fileExtension == \"3105pass\"", patch)
         self.assertIn("!summary.isPasswordProtected", patch)
         self.assertIn("destinationExtension = summary.isPasswordProtected ? \"3105pass\" : \"3105\"", patch)
         self.assertIn('["3105", "3105pass"].contains(file.pathExtension.lowercased())', patch)
@@ -366,6 +421,48 @@ class DeclaredTypeTests(unittest.TestCase):
         self.assertIn("testMultiBundleRollbackAndFingerprintValidation()", runtime_tests)
         self.assertIn("testMultiBundleInterruptedApplyRecovery()", runtime_tests)
         self.assertIn("containerFingerprints: [String: Data]?", patch)
+
+    def test_directory_only_transactions_have_recoverable_journal_targets(self):
+        patch = (ROOT / "WQPatch.swift").read_text(encoding="utf-8")
+        runtime_tests = (ROOT / "tests" / "WQPatchTests.swift").read_text(encoding="utf-8")
+        self.assertIn("declaredDirectoryTargets", patch)
+        self.assertIn("validateJournalContents", patch)
+        self.assertIn("directoryExists(relativePath:", patch)
+        self.assertIn("testDirectoriesOnlyApplyRestoreAndInspect()", runtime_tests)
+        self.assertIn("testDirectoryApplyRecoversAfterInterruption()", runtime_tests)
+        self.assertIn("testDirectoryRestorePreservesUnexpectedContent()", runtime_tests)
+        self.assertIn("testDirectoryTargetsRejectTraversalAndSymlinks()", runtime_tests)
+        self.assertIn("testTamperedDirectoryJournalCannotEscapeBundle()", runtime_tests)
+        self.assertIn("testEmptyDirectoryJournalWithoutTargetsRequiresRecovery()", runtime_tests)
+
+    def test_journal_v5_authenticates_directory_ownership(self):
+        patch = (ROOT / "WQPatch.swift").read_text(encoding="utf-8")
+        runtime_tests = (ROOT / "tests" / "WQPatchTests.swift").read_text(encoding="utf-8")
+        runner = (ROOT / "tests" / "run_all_tests.sh").read_text(encoding="utf-8")
+        self.assertIn("private static let schemaVersion = 5", patch)
+        self.assertIn("journalIntegrityTag(for: journal, key: readJournalIntegrityKey())", patch)
+        self.assertIn("func readJournalIntegrityKey() throws -> Data", patch)
+        self.assertIn("func ensureJournalIntegrityKeyExists() throws", patch)
+        self.assertIn("maximumJournalBytes", patch)
+        self.assertIn("pendingDirectoryTarget", patch)
+        self.assertIn("isValidJournalIntegrityTag(storedTag, for: journal)", patch)
+        self.assertIn("journal.createdDirectoryIdentities", patch)
+        self.assertIn("legacy_unverified", patch)
+        self.assertIn("testJournalIntegrityRejectsTampering()", runtime_tests)
+        self.assertIn("testTamperedJournalRollbackPreservesFilesystem()", runtime_tests)
+        self.assertIn("testSchemaTwoJournalRestore()", runtime_tests)
+        self.assertIn("testSchemaThreeJournalRestore()", runtime_tests)
+        self.assertIn("testSchemaFourJournalRestore()", runtime_tests)
+        self.assertIn("testDirectoryCreationRacePreservesForeignDirectory()", runtime_tests)
+        self.assertIn("testDirectorySubstitutionPreservesForeignDirectory()", runtime_tests)
+        self.assertIn("testDirectoryRemovalRacePreservesReplacement()", runtime_tests)
+        self.assertIn("testDirectoryRestoreRecoversAfterQuarantineInterruption()", runtime_tests)
+        self.assertIn("testDirectoryMkdirInterruptionPreservesUnownedDirectory()", runtime_tests)
+        self.assertIn("testJournalKeyLossRequiresRecoveryWithoutMutation()", runtime_tests)
+        self.assertIn("testJournalSizeAndStructureLimits()", runtime_tests)
+        self.assertIn("renameatx_np(parentFD, leafName, parentFD, quarantine, RENAME_EXCL)", patch)
+        self.assertIn("quarantineName(for: entry.identity)", patch)
+        self.assertIn("swiftc -D WQPATCH_TESTING -swift-version 5 -warnings-as-errors", runner)
 
     def test_apps_manager_backups_are_imported_as_zip(self):
         # Import as Backup's picker offers ZIPs; an .adbk is one (issue #19).

@@ -1,6 +1,9 @@
 name: Build WQ Files 3105
 
 on:
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
   push:
     branches:
@@ -11,17 +14,23 @@ permissions:
 
 jobs:
   build:
-    name: Test, build and optionally sign IPA
+    name: Clean-checkout tests and iOS build
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 90
 
     steps:
-      - name: Download project
+      - name: Checkout clean source
         uses: actions/checkout@v4
 
-      - name: Select Xcode toolchain
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Select and report Apple toolchain
+        shell: bash
         run: |
-          mkdir -p .work/build
+          set -euo pipefail
           DEVELOPER_DIR="$(xcode-select -p)"
           case "$DEVELOPER_DIR" in
             */Xcode*.app/Contents/Developer) ;;
@@ -30,162 +39,92 @@ jobs:
               exit 1
               ;;
           esac
-          {
-            echo "Source revision: $(git rev-parse HEAD)"
-            echo "Developer directory: $DEVELOPER_DIR"
-            xcodebuild -version
-            echo "iPhoneOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
-            echo "macOS SDK: $(xcrun --sdk macosx --show-sdk-version)"
-            swift --version
-          } 2>&1 | tee .work/build/toolchain.log
+          xcodebuild -version
+          swift --version
+          echo "iPhoneOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "macOS SDK: $(xcrun --sdk macosx --show-sdk-version)"
+          python --version
+          xcrun --find clang
+          for tool in perl zip unzip plutil; do command -v "$tool"; done
 
-      - name: Run Apple and portable regression suites
-        run: |
-          set -o pipefail
-          if bash tests/run_all_tests.sh 2>&1 | tee .work/build/tests-console.log; then
-            printf 'PASS: bash tests/run_all_tests.sh\n' > .work/build/tests-result.txt
-          else
-            status=$?
-            printf 'FAIL (exit %s): bash tests/run_all_tests.sh\n' "$status" > .work/build/tests-result.txt
-            exit "$status"
-          fi
-
-      - name: Detect optional iOS signing configuration
-        id: signing
-        env:
-          IOS_CERTIFICATE_P12_BASE64: ${{ secrets.IOS_CERTIFICATE_P12_BASE64 }}
-          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
-          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+      - name: Verify clean-checkout dependencies
+        shell: bash
         run: |
           set -euo pipefail
-          if [[ -z "$IOS_CERTIFICATE_P12_BASE64" \
-             && -z "$IOS_CERTIFICATE_PASSWORD" \
-             && -z "$IOS_PROVISIONING_PROFILE_BASE64" ]]; then
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "Signing secrets are not configured; the workflow will validate an .app only."
-          elif [[ -n "$IOS_CERTIFICATE_P12_BASE64" \
-               && -n "$IOS_CERTIFICATE_PASSWORD" \
-               && -n "$IOS_PROVISIONING_PROFILE_BASE64" ]]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "Configure all three iOS signing secrets, or none of them." >&2
+          required=(
+            WQWallpaperLabManager.swift
+            WallpaperLabModels.swift
+            WallpaperLabService.swift
+            WallpaperInstaller.swift
+            exploit/wallpaper_zip.c
+            exploit/wallpaper_zip.h
+            tests/WallpaperLabTests.swift
+            SecureZIPArchive.swift
+          )
+          for path in "${required[@]}"; do
+            test -s "$path" || { echo "missing or empty dependency: $path" >&2; exit 1; }
+          done
+          grep -Fq 'int wallpaper_zip_extract_entry(' exploit/wallpaper_zip.h
+          grep -Fq 'int wallpaper_zip_extract_entry(' exploit/wallpaper_zip.c
+          grep -Fq '@_silgen_name("wallpaper_zip_extract_entry")' SecureZIPArchive.swift
+          grep -Fq 'tests/WallpaperLabTests.swift' tests/run_all_tests.sh
+          grep -Fq 'WQFiles-Swift.h' build.sh
+          if grep -Fq 'tests/WallpaperLabTests.swift' build.sh; then
+            echo "WallpaperLab runtime tests must not be an application source" >&2
             exit 1
           fi
+          grep -Fq 'WallpaperLabModels.swift' build.sh
+          grep -Fq 'WallpaperLabService.swift' build.sh
+          grep -Fq 'WallpaperInstaller.swift' build.sh
+          grep -Fq 'WQWallpaperLabManager.swift' build.sh
+          grep -Fq 'exploit/wallpaper_zip.c' build.sh
 
-      - name: Import signing certificate and provisioning profile
-        if: steps.signing.outputs.enabled == 'true'
-        id: signing-assets
-        env:
-          IOS_CERTIFICATE_P12_BASE64: ${{ secrets.IOS_CERTIFICATE_P12_BASE64 }}
-          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
-          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+      - name: Run Python tests
+        run: python -m unittest discover -s tests -p 'test_*.py' -v
+
+      - name: Run browser UI regressions
+        run: python tests/browser_ui_regressions.py
+
+      - name: Run Apple regression suites
+        run: bash tests/run_all_tests.sh
+
+      - name: Compile and run strict WQPatch Swift tests
+        shell: bash
         run: |
           set -euo pipefail
-          KEYCHAIN_PATH="$RUNNER_TEMP/wqfiles-signing.keychain-db"
-          CERTIFICATE_PATH="$RUNNER_TEMP/wqfiles-signing.p12"
-          CERTIFICATE_PEM_PATH="$RUNNER_TEMP/wqfiles-signing-cert.pem"
-          CERTIFICATE_DER_PATH="$RUNNER_TEMP/wqfiles-signing-cert.der"
-          PROFILE_PATH="$RUNNER_TEMP/wqfiles.mobileprovision"
-          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          mkdir -p .work/build
+          xcrun --sdk macosx swiftc -D WQPATCH_TESTING -swift-version 5 -warnings-as-errors \
+            WQPatch.swift tests/WQPatchTests.swift -framework CryptoKit -framework Security \
+            -o .work/build/WQPatchTests
+          .work/build/WQPatchTests
 
-          printf '%s' "$IOS_CERTIFICATE_P12_BASE64" | base64 -D > "$CERTIFICATE_PATH"
-          printf '%s' "$IOS_PROVISIONING_PROFILE_BASE64" | base64 -D > "$PROFILE_PATH"
-          openssl pkcs12 -in "$CERTIFICATE_PATH" -clcerts -nokeys \
-            -passin env:IOS_CERTIFICATE_PASSWORD -out "$CERTIFICATE_PEM_PATH"
-          openssl x509 -in "$CERTIFICATE_PEM_PATH" -outform DER -out "$CERTIFICATE_DER_PATH"
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security import "$CERTIFICATE_PATH" -k "$KEYCHAIN_PATH" \
-            -P "$IOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
-          security set-key-partition-list -S apple-tool:,apple: -s \
-            -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" >/dev/null
-          security list-keychains -d user -s "$KEYCHAIN_PATH"
+      - name: Compile wallpaper ZIP dependency
+        run: xcrun --sdk macosx clang -Wall -Wextra -Werror -I. -c exploit/wallpaper_zip.c -o .work/build/wallpaper_zip.o
 
-          IDENTITIES="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" \
-            | awk '/^[[:space:]]*[0-9]+\)/ { print $2 }')"
-          IDENTITY_COUNT="$(printf '%s\n' "$IDENTITIES" | sed '/^[[:space:]]*$/d' | wc -l | tr -d '[:space:]')"
-          if [[ "$IDENTITY_COUNT" != "1" ]]; then
-            echo "The P12 must contain exactly one valid code-signing identity; found $IDENTITY_COUNT." >&2
-            exit 1
-          fi
-          IDENTITY="$(printf '%s\n' "$IDENTITIES" | sed -n '1p')"
-          {
-            echo "keychain_path=$KEYCHAIN_PATH"
-            echo "certificate_path=$CERTIFICATE_PATH"
-            echo "certificate_der_path=$CERTIFICATE_DER_PATH"
-            echo "profile_path=$PROFILE_PATH"
-            echo "codesign_identity=$IDENTITY"
-          } >> "$GITHUB_OUTPUT"
+      - name: Compile and run WallpaperLab tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun --sdk macosx swiftc -swift-version 5 -warnings-as-errors \
+            WallpaperLabModels.swift SecureZIPArchive.swift WallpaperInstaller.swift \
+            tests/WallpaperLabTests.swift .work/build/wallpaper_zip.o -lz \
+            -o .work/build/WallpaperLabTests
+          .work/build/WallpaperLabTests
 
-      - name: Compile and validate without an IPA
-        if: steps.signing.outputs.enabled == 'false'
+      - name: Build and verify iOS app without an IPA
+        shell: bash
         env:
           WQ_SKIP_PREFLIGHT: "1"
           WQ_VALIDATE_ONLY: "1"
           WQ_VALIDATION_APP_PATH: ".work/build/WQFiles.app"
+        run: bash build.sh
+
+      - name: Verify built app
+        shell: bash
         run: |
-          set -o pipefail
-          if bash build.sh 2>&1 | tee .work/build/application-build.log; then
-            printf 'PASS: bash build.sh (validation-only; no IPA created)\n' > .work/build/build-result.txt
-          else
-            status=$?
-            printf 'FAIL (exit %s): bash build.sh\n' "$status" > .work/build/build-result.txt
-            exit "$status"
-          fi
-
-      - name: Build and package signed IPA
-        if: steps.signing.outputs.enabled == 'true'
-        env:
-          WQ_SKIP_PREFLIGHT: "1"
-          WQ_CODESIGN_IDENTITY: ${{ steps.signing-assets.outputs.codesign_identity }}
-          WQ_PROVISIONING_PROFILE_PATH: ${{ steps.signing-assets.outputs.profile_path }}
-          WQ_SIGNING_CERTIFICATE_PATH: ${{ steps.signing-assets.outputs.certificate_der_path }}
-          WQ_SIGNING_KEYCHAIN_PATH: ${{ steps.signing-assets.outputs.keychain_path }}
-          WQFILES_FINAL_IPA: ".work/build/WQFiles.ipa"
-        run: |
-          set -o pipefail
-          if bash build.sh 2>&1 | tee .work/build/application-build.log; then
-            printf 'PASS: bash build.sh (signed IPA)\n' > .work/build/build-result.txt
-          else
-            status=$?
-            printf 'FAIL (exit %s): bash build.sh\n' "$status" > .work/build/build-result.txt
-            exit "$status"
-          fi
-
-      - name: Remove temporary signing assets
-        if: always() && steps.signing.outputs.enabled == 'true'
-        env:
-          KEYCHAIN_PATH: ${{ runner.temp }}/wqfiles-signing.keychain-db
-          CERTIFICATE_PATH: ${{ runner.temp }}/wqfiles-signing.p12
-          CERTIFICATE_PEM_PATH: ${{ runner.temp }}/wqfiles-signing-cert.pem
-          CERTIFICATE_DER_PATH: ${{ runner.temp }}/wqfiles-signing-cert.der
-          PROFILE_PATH: ${{ runner.temp }}/wqfiles.mobileprovision
-        run: |
-          if [[ -f "$KEYCHAIN_PATH" ]]; then
-            security delete-keychain "$KEYCHAIN_PATH" || true
-          fi
-          rm -f -- "$CERTIFICATE_PATH" "$CERTIFICATE_PEM_PATH" \
-            "$CERTIFICATE_DER_PATH" "$PROFILE_PATH"
-
-      - name: Upload Apple validation evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: WQ-Files-3105-Apple-Validation
-          path: |
-            .work/tests/**
-            .work/build/**
-            !.work/build/WQFiles.ipa
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Upload signed IPA
-        if: success() && steps.signing.outputs.enabled == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: WQ-Files-3105-IPA
-          path: .work/build/WQFiles.ipa
-          if-no-files-found: error
-          retention-days: 30
+          set -euo pipefail
+          APP=".work/build/WQFiles.app"
+          test -x "$APP/WQFiles"
+          test -f "$APP/Info.plist"
+          test -f "$APP/Metadata.appintents/extract.actionsdata"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist")" = "15.0"

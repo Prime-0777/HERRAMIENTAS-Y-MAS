@@ -119,7 +119,7 @@ compile_run WQCrashTests WQCrash.m tests/WQCrashTests.m
 compile_run WQLaunchServicesTests -DWQ_LS_TESTING WQLaunchServices.m WQLocalization.m tests/WQLaunchServicesTests.m
 
 printf '\n== WQPatchTests (runtime filesystem and package tests) ==\n'
-xcrun --sdk macosx swiftc -swift-version 5 -warnings-as-errors \
+xcrun --sdk macosx swiftc -D WQPATCH_TESTING -swift-version 5 -warnings-as-errors \
     WQPatch.swift tests/WQPatchTests.swift -framework CryptoKit -framework Security \
     -o "$OUT/WQPatchTests" > "$OUT/WQPatchTests-build.log" 2>&1 || {
         cat "$OUT/WQPatchTests-build.log" >&2
