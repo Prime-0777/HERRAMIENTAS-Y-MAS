@@ -23,6 +23,7 @@ static inline unsigned long long wq_allocated_size(const struct stat *st)
 
 // Log shared with the UI.
 void wq_log(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+void wq_log_message(NSString *message);
 
 // Which sandbox-escape primitive wq_grant uses (Settings → Troubleshooting).
 typedef NS_ENUM(NSInteger, WQAccessRoute) {

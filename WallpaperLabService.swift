@@ -171,7 +171,7 @@ enum WallpaperDeviceAccessService {
         do {
             try WallpaperPackageStore.delete(package)
         } catch {
-            wq_log("wallpaper: staged package leftover after apply")
+            wq_log_message("wallpaper: staged package leftover after apply")
         }
         return receipt
         }
