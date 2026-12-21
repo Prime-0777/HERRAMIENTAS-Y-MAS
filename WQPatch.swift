@@ -1082,6 +1082,7 @@ enum WQPatchTransaction {
     private static func restoreTraceStep<T>(
         _ name: String,
         enabled: Bool = true,
+        includeErrorDetails: Bool = true,
         operation: () throws -> T
     ) throws -> T {
 #if WQPATCH_TESTING
@@ -1092,7 +1093,11 @@ enum WQPatchTransaction {
             restoreTrace("STEP PASS: \(name)")
             return result
         } catch {
-            restoreTrace("STEP FAIL: \(name): \(String(reflecting: error))")
+            if includeErrorDetails {
+                restoreTrace("STEP FAIL: \(name): \(String(reflecting: error))")
+            } else {
+                restoreTrace("STEP FAIL: \(name)")
+            }
             throw error
         }
 #else
@@ -1687,7 +1692,7 @@ enum WQPatchTransaction {
         fileManager: FileManager = .default
     ) throws {
         do {
-            try restoreTraceStep("lock backup root and run restoreLocked") {
+            try restoreTraceStep("lock backup root and run restoreLocked", includeErrorDetails: false) {
                 try SecurePatchFileSystem.withTransactionLock(at: backupRoot) {
                     try restoreLocked(
                         projectID: projectID,
@@ -1716,7 +1721,7 @@ enum WQPatchTransaction {
                 }
             }
             do {
-                try restoreTraceStep("persist failed Restore attempt") {
+                try restoreTraceStep("persist failed Restore attempt", includeErrorDetails: false) {
                     try SecurePatchFileSystem.withTransactionLock(at: backupRoot) {
                         try recordRestoreAttempt(
                             projectID: projectID,
@@ -1756,7 +1761,12 @@ enum WQPatchTransaction {
             enabled: Bool = true,
             operation: () throws -> T
         ) throws -> T {
-            let result = try restoreTraceStep(name, enabled: enabled, operation: operation)
+            let result = try restoreTraceStep(
+                name,
+                enabled: enabled,
+                includeErrorDetails: false,
+                operation: operation
+            )
 #if WQPATCH_TESTING
             lastCompletedRestoreStep = name
 #endif
@@ -2039,7 +2049,11 @@ enum WQPatchTransaction {
             }
         } catch {
             let operationError = error
-            restoreTraceError("RESTORE ORIGINAL ERROR BEFORE ROLLBACK", error: operationError)
+            if operationError is DirectoryRemovalFailure {
+                restoreTrace("RESTORE ROLLBACK AFTER DIRECTORY REMOVAL FAILURE")
+            } else {
+                restoreTraceError("RESTORE ORIGINAL ERROR BEFORE ROLLBACK", error: operationError)
+            }
 #if WQPATCH_TESTING
             restoreTrace("LAST RESTORE STEP COMPLETED BEFORE FAILURE: \(lastCompletedRestoreStep)")
 #endif
@@ -2056,27 +2070,30 @@ enum WQPatchTransaction {
                     try restoreLockedStep("persist journal after directory-removal failure") {
                         try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
                     }
-                    throw WQPatchError.recoveryRequired
-                }
-                journal.status = Status.applied
-                journal.recoveryDirectoryName = nil
-                for index in journal.records.indices {
-                    journal.records[index].recoveryFile = nil
-                    journal.records[index].recoveryMode = nil
-                }
-                try restoreLockedStep("persist journal after Restore rollback") {
-                    try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
-                }
-                do {
-                    try fileManager.removeItem(at: recoveryDirectory)
-                } catch {
-                    restoreTraceError("RECOVERY DIRECTORY CLEANUP AFTER ROLLBACK SECONDARY ERROR", error: error)
+                } else {
+                    journal.status = Status.applied
+                    journal.recoveryDirectoryName = nil
+                    for index in journal.records.indices {
+                        journal.records[index].recoveryFile = nil
+                        journal.records[index].recoveryMode = nil
+                    }
+                    try restoreLockedStep("persist journal after Restore rollback") {
+                        try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
+                    }
+                    do {
+                        try fileManager.removeItem(at: recoveryDirectory)
+                    } catch {
+                        restoreTraceError("RECOVERY DIRECTORY CLEANUP AFTER ROLLBACK SECONDARY ERROR", error: error)
+                    }
                 }
             } catch {
                 restoreTraceError("RESTORE ROLLBACK OR RECOVERY SECONDARY ERROR", error: error)
 #if WQPATCH_TESTING
                 restoreTrace("LAST RESTORE STEP COMPLETED BEFORE SECONDARY FAILURE: \(lastCompletedRestoreStep)")
 #endif
+                throw WQPatchError.recoveryRequired
+            }
+            if operationError is DirectoryRemovalFailure {
                 throw WQPatchError.recoveryRequired
             }
             throw operationError
@@ -2104,7 +2121,11 @@ enum WQPatchTransaction {
         journal.restoreAttempts = (journal.restoreAttempts ?? []) + [
             RestoreAttempt(attemptedAt: Date(), result: result)
         ]
-        try restoreTraceStep("write failed Restore attempt journal", enabled: restoreDiagnostics) {
+        try restoreTraceStep(
+            "write failed Restore attempt journal",
+            enabled: restoreDiagnostics,
+            includeErrorDetails: false
+        ) {
             try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
         }
     }
@@ -3251,6 +3272,7 @@ enum WQPatchTransaction {
             let recordLabel = "\(record.bundleID ?? journal.bundleID):\(record.relativePath)"
             let rootURL: URL = try restoreTraceStep(
                 "resolve rollback root \(recordLabel)",
+                includeErrorDetails: false,
                 operation: {
                     try root(for: record, journal: journal, roots: roots)
                 }
@@ -3259,7 +3281,10 @@ enum WQPatchTransaction {
                 restoreTrace("CONDITION FAIL: interrupted Restore lacks recovery file for \(recordLabel)")
                 throw WQPatchError.recoveryRequired
             }
-            let restoredCurrent = try restoreTraceStep("read rollback snapshot \(recoveryFile)") {
+            let restoredCurrent = try restoreTraceStep(
+                "read rollback snapshot \(recoveryFile)",
+                includeErrorDetails: false
+            ) {
                 try readSupportFile(name: recoveryFile, directory: recoveryDirectory)
             }
             let current = try SecurePatchFileSystem.readFile(
@@ -3281,7 +3306,10 @@ enum WQPatchTransaction {
                     throw WQPatchError.targetModified
                 }
             }
-            try restoreTraceStep("restore replacement from rollback snapshot \(recordLabel)") {
+            try restoreTraceStep(
+                "restore replacement from rollback snapshot \(recordLabel)",
+                includeErrorDetails: false
+            ) {
                 try SecurePatchFileSystem.atomicReplace(
                     restoredCurrent,
                     relativePath: record.relativePath,
@@ -3318,7 +3346,7 @@ enum WQPatchTransaction {
     ) throws {
         let recoveryName = journal.recoveryDirectoryName
         do {
-            try restoreTraceStep("restore pre-Restore replacement state") {
+            try restoreTraceStep("restore pre-Restore replacement state", includeErrorDetails: false) {
                 try rollbackRestore(journal: journal, transactionDirectory: transactionDirectory, roots: roots)
             }
             journal.status = .applied
@@ -3327,7 +3355,7 @@ enum WQPatchTransaction {
                 journal.records[index].recoveryFile = nil
                 journal.records[index].recoveryMode = nil
             }
-            try restoreTraceStep("persist recovered applied journal") {
+            try restoreTraceStep("persist recovered applied journal", includeErrorDetails: false) {
                 try writeJournal(&journal, to: transactionDirectory.appendingPathComponent(journalName))
             }
             if let recoveryName {
@@ -3800,7 +3828,10 @@ enum WQPatchTransaction {
                     return leftDepth == rightDepth ? $0.0 > $1.0 : leftDepth > rightDepth
                 }
             if !entries.isEmpty {
-                    try restoreTraceStep("remove \(entries.count) owned directories for \(bundleID)") {
+                    try restoreTraceStep(
+                        "remove \(entries.count) owned directories for \(bundleID)",
+                        includeErrorDetails: false
+                    ) {
                         try SecurePatchFileSystem.removeEmptyDirectories(
                             entries,
                             root: root,
@@ -3856,7 +3887,8 @@ enum WQPatchTransaction {
                 throw WQPatchError.recoveryRequired
             }
             let current = try restoreTraceStep(
-                "read planned directory identity \(entry.bundleID):\(entry.relativePath)"
+                "read planned directory identity \(entry.bundleID):\(entry.relativePath)",
+                includeErrorDetails: !diagnosing
             ) {
                 try SecurePatchFileSystem.directoryIdentity(
                     relativePath: entry.relativePath,
