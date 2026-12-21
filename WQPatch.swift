@@ -1831,17 +1831,17 @@ enum WQPatchTransaction {
 
         for record in journal.records {
             let recordLabel = "\(record.bundleID ?? journal.bundleID):\(record.relativePath)"
-            let root: URL = try restoreTraceStep("resolve target root \(recordLabel)") {
+            let rootURL: URL = try restoreTraceStep("resolve target root \(recordLabel)") {
                 try root(for: record, journal: journal, roots: roots)
             }
             traceFilesystemIdentity(
-                at: root.appendingPathComponent(record.relativePath),
+                at: rootURL.appendingPathComponent(record.relativePath),
                 label: "target before Restore validation \(recordLabel)"
             )
             let current = try restoreTraceStep("read current target \(recordLabel)") {
                 try SecurePatchFileSystem.readFile(
                     relativePath: record.relativePath,
-                    root: root,
+                    root: rootURL,
                     allowMissing: false
                 )
             }
@@ -1891,7 +1891,7 @@ enum WQPatchTransaction {
         }
         for (index, record) in journal.records.enumerated() {
             let recordLabel = "\(record.bundleID ?? journal.bundleID):\(record.relativePath)"
-            let root: URL = try restoreTraceStep("resolve recovery snapshot root \(recordLabel)") {
+            let rootURL: URL = try restoreTraceStep("resolve recovery snapshot root \(recordLabel)") {
                 try root(for: record, journal: journal, roots: roots)
             }
             guard let current = try restoreTraceStep(
@@ -1899,7 +1899,7 @@ enum WQPatchTransaction {
                 operation: {
                     try SecurePatchFileSystem.readFile(
                         relativePath: record.relativePath,
-                        root: root,
+                        root: rootURL,
                         allowMissing: false
                     )
                 }
@@ -1926,7 +1926,7 @@ enum WQPatchTransaction {
                     try beforeWrite?(index)
                 }
                 let recordLabel = "\(record.bundleID ?? journal.bundleID):\(record.relativePath)"
-                let root: URL = try restoreTraceStep(
+                let rootURL: URL = try restoreTraceStep(
                     "resolve write root \(recordLabel)",
                     operation: {
                         try root(for: record, journal: journal, roots: roots)
@@ -1944,7 +1944,7 @@ enum WQPatchTransaction {
                         try SecurePatchFileSystem.atomicReplace(
                             original,
                             relativePath: record.relativePath,
-                            root: root,
+                            root: rootURL,
                             expectedCurrentDigest: record.replacementDigest,
                             expectedAbsent: false,
                             expectedCurrentMode: record.replacementMode,
@@ -1952,12 +1952,12 @@ enum WQPatchTransaction {
                         )
                     }
                     let restoredDigest = try restoreTraceStep("verify restored file digest \(recordLabel)") {
-                        try SecurePatchFileSystem.digestFile(relativePath: record.relativePath, root: root)
+                        try SecurePatchFileSystem.digestFile(relativePath: record.relativePath, root: rootURL)
                     }
                     let restored = try restoreTraceStep("read restored file mode \(recordLabel)") {
                         try SecurePatchFileSystem.readFile(
                             relativePath: record.relativePath,
-                            root: root,
+                            root: rootURL,
                             allowMissing: false
                         )
                     }
@@ -1980,7 +1980,7 @@ enum WQPatchTransaction {
                     try restoreTraceStep("remove newly created target \(recordLabel)") {
                         try SecurePatchFileSystem.removeFile(
                             relativePath: record.relativePath,
-                            root: root,
+                            root: rootURL,
                             expectedDigest: record.replacementDigest,
                             expectedMode: record.replacementMode
                         )
