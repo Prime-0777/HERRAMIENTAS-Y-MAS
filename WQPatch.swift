@@ -1821,7 +1821,8 @@ enum WQPatchTransaction {
             try rootsForJournal(journal, suppliedRoots: suppliedRoots, restoreDiagnostics: true)
         }
         restoreTrace("ROOTS: \(roots.map { "\($0.key)=\($0.value.path)" })")
-        let transactionDirectory = journalURL(for: journal, backupRoot: backupRoot)
+        let journalFileURL = journalURL(for: journal, backupRoot: backupRoot)
+        let transactionDirectory = journalFileURL.deletingLastPathComponent()
         if journal.schemaVersion < schemaVersion {
             let legacyCreatedDirectoryTargets = try restoreLockedStep("validate legacy directory ownership") {
                 try directoryTargets(in: journal)
@@ -1854,7 +1855,7 @@ enum WQPatchTransaction {
             }
             journal.status = .rolledBack
             try restoreLockedStep("persist rolled-back journal") {
-                try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
+                try writeJournal(&journal, to: journalFileURL)
             }
             return
         }
@@ -1951,7 +1952,7 @@ enum WQPatchTransaction {
         journal.status = .restoring
         journal.recoveryDirectoryName = recoveryDirectory.lastPathComponent
         try restoreLockedStep("persist restoring journal") {
-            try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
+            try writeJournal(&journal, to: journalFileURL)
         }
 
         do {
@@ -2040,7 +2041,7 @@ enum WQPatchTransaction {
                 RestoreAttempt(attemptedAt: Date(), result: "restored")
             ]
             try restoreLockedStep("persist restored journal") {
-                try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
+                try writeJournal(&journal, to: journalFileURL)
             }
             do {
                 try fileManager.removeItem(at: recoveryDirectory)
@@ -2068,7 +2069,7 @@ enum WQPatchTransaction {
                 if operationError is DirectoryRemovalFailure {
                     restoreTrace("CONDITION: directory removal failed; retain restoring journal for recovery")
                     try restoreLockedStep("persist journal after directory-removal failure") {
-                        try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
+                        try writeJournal(&journal, to: journalFileURL)
                     }
                 } else {
                     journal.status = Status.applied
@@ -2078,7 +2079,7 @@ enum WQPatchTransaction {
                         journal.records[index].recoveryMode = nil
                     }
                     try restoreLockedStep("persist journal after Restore rollback") {
-                        try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
+                        try writeJournal(&journal, to: journalFileURL)
                     }
                     do {
                         try fileManager.removeItem(at: recoveryDirectory)
