@@ -1627,15 +1627,18 @@ enum WQPatchTransaction {
     ) throws {
         let bundleIDs = try restoreTraceStep("resolve bundle ID for single-root Restore") {
             try SecurePatchFileSystem.withTransactionLock(at: backupRoot) {
-                guard let journal = try restoreTraceStep("load active journal for bundle resolution") {
-                    try activeJournal(
-                        projectID: projectID,
-                        sourceRuleID: sourceRuleID,
-                        backupRoot: backupRoot,
-                        fileManager: fileManager,
-                        restoreDiagnostics: true
-                    )
-                } else {
+                guard let journal = try restoreTraceStep<Journal?>(
+                    "load active journal for bundle resolution",
+                    operation: {
+                        try activeJournal(
+                            projectID: projectID,
+                            sourceRuleID: sourceRuleID,
+                            backupRoot: backupRoot,
+                            fileManager: fileManager,
+                            restoreDiagnostics: true
+                        )
+                    }
+                ) else {
                     restoreTrace("CONDITION FAIL: no active journal for project \(projectID)")
                     throw WQPatchError.restoreFailed
                 }
@@ -1736,15 +1739,18 @@ enum WQPatchTransaction {
         afterDirectoryRemoval: ((Int) throws -> Void)?,
         fileManager: FileManager
     ) throws {
-        guard var journal = try restoreTraceStep("validate and load active journal") {
-            try activeJournal(
-                projectID: projectID,
-                sourceRuleID: sourceRuleID,
-                backupRoot: backupRoot,
-                fileManager: fileManager,
-                restoreDiagnostics: true
-            )
-        } else {
+        guard var journal = try restoreTraceStep<Journal?>(
+            "validate and load active journal",
+            operation: {
+                try activeJournal(
+                    projectID: projectID,
+                    sourceRuleID: sourceRuleID,
+                    backupRoot: backupRoot,
+                    fileManager: fileManager,
+                    restoreDiagnostics: true
+                )
+            }
+        ) else {
             restoreTrace("CONDITION FAIL: active journal not found")
             throw WQPatchError.restoreFailed
         }
@@ -1822,7 +1828,7 @@ enum WQPatchTransaction {
 
         for record in journal.records {
             let recordLabel = "\(record.bundleID ?? journal.bundleID):\(record.relativePath)"
-            let root = try restoreTraceStep("resolve target root \(recordLabel)") {
+            let root: URL = try restoreTraceStep("resolve target root \(recordLabel)") {
                 try root(for: record, journal: journal, roots: roots)
             }
             traceFilesystemIdentity(
@@ -1882,7 +1888,7 @@ enum WQPatchTransaction {
         }
         for (index, record) in journal.records.enumerated() {
             let recordLabel = "\(record.bundleID ?? journal.bundleID):\(record.relativePath)"
-            let root = try restoreTraceStep("resolve recovery snapshot root \(recordLabel)") {
+            let root: URL = try restoreTraceStep("resolve recovery snapshot root \(recordLabel)") {
                 try root(for: record, journal: journal, roots: roots)
             }
             guard let current = try restoreTraceStep(
@@ -1917,7 +1923,7 @@ enum WQPatchTransaction {
                     try beforeWrite?(index)
                 }
                 let recordLabel = "\(record.bundleID ?? journal.bundleID):\(record.relativePath)"
-                let root = try restoreTraceStep(
+                let root: URL = try restoreTraceStep(
                     "resolve write root \(recordLabel)",
                     operation: {
                         try root(for: record, journal: journal, roots: roots)
@@ -3204,7 +3210,7 @@ enum WQPatchTransaction {
         let recoveryDirectory = transactionDirectory.appendingPathComponent(recoveryName, isDirectory: true)
         for record in journal.records {
             let recordLabel = "\(record.bundleID ?? journal.bundleID):\(record.relativePath)"
-            let root = try restoreTraceStep(
+            let root: URL = try restoreTraceStep(
                 "resolve rollback root \(recordLabel)",
                 operation: {
                     try root(for: record, journal: journal, roots: roots)
