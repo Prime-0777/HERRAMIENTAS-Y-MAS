@@ -1627,9 +1627,9 @@ enum WQPatchTransaction {
     ) throws {
         let bundleIDs = try restoreTraceStep("resolve bundle ID for single-root Restore") {
             try SecurePatchFileSystem.withTransactionLock(at: backupRoot) {
-                guard let journal = try restoreTraceStep<Journal?>(
+                guard let journal = try restoreTraceStep(
                     "load active journal for bundle resolution",
-                    operation: {
+                    operation: { () throws -> Journal? in
                         try activeJournal(
                             projectID: projectID,
                             sourceRuleID: sourceRuleID,
@@ -1739,9 +1739,9 @@ enum WQPatchTransaction {
         afterDirectoryRemoval: ((Int) throws -> Void)?,
         fileManager: FileManager
     ) throws {
-        guard var journal = try restoreTraceStep<Journal?>(
+        guard var journal = try restoreTraceStep(
             "validate and load active journal",
-            operation: {
+            operation: { () throws -> Journal? in
                 try activeJournal(
                     projectID: projectID,
                     sourceRuleID: sourceRuleID,
@@ -1767,13 +1767,16 @@ enum WQPatchTransaction {
         let pendingTargetSummary = journal.pendingDirectoryTarget.map {
             "\($0.bundleID):\($0.relativePath)"
         } ?? "nil"
-        restoreTrace(
-            "JOURNAL: schema=\(journal.schemaVersion) status=\(journal.status) " +
-                "project=\(journal.projectID) transaction=\(journal.transactionID) " +
-                "tagBytes=\(journal.integrityTag?.count ?? 0) " +
-                "pending=\(pendingTargetSummary) records=\(recordSummary) " +
-                "directoryPlan=\(directoryPlanSummary) ownedDirectories=\(ownedDirectorySummary)"
-        )
+#if WQPATCH_TESTING
+        let journalTraceMessage: String = [
+            "JOURNAL: schema=\(journal.schemaVersion) status=\(journal.status)",
+            "project=\(journal.projectID) transaction=\(journal.transactionID)",
+            "tagBytes=\(journal.integrityTag?.count ?? 0)",
+            "pending=\(pendingTargetSummary) records=\(recordSummary)",
+            "directoryPlan=\(directoryPlanSummary) ownedDirectories=\(ownedDirectorySummary)"
+        ].joined(separator: " ")
+        restoreTrace(journalTraceMessage)
+#endif
         if let transactionID, journal.transactionID != transactionID {
             restoreTrace(
                 "CONDITION FAIL: requested transaction \(transactionID), journal has \(journal.transactionID)"
