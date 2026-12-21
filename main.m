@@ -5211,11 +5211,15 @@ static NSString *const kWQSearchSubfoldersPref = @"WQSearchSubfolders";
                     field.placeholder = WQLocalizedNullable(@"Password (leave blank for public)");
                 }];
                 [nameAlert addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
+                __weak WQDirViewController *weakOwner = strongSelf;
                 __weak UIAlertController *weakNameAlert = nameAlert;
                 [nameAlert addAction:wq_alert_action(@"Create", UIAlertActionStyleDefault, ^(UIAlertAction *__unused action) {
-                    NSString *patchName = weakNameAlert.textFields.firstObject.text;
-                    NSString *patchPassword = weakNameAlert.textFields.count > 1
-                        ? weakNameAlert.textFields[1].text : @"";
+                    WQDirViewController *currentOwner = weakOwner;
+                    UIAlertController *currentAlert = weakNameAlert;
+                    if (!currentOwner || !currentAlert) return;
+                    NSString *patchName = currentAlert.textFields.firstObject.text;
+                    NSString *patchPassword = currentAlert.textFields.count > 1
+                        ? currentAlert.textFields[1].text : @"";
                     NSError *error = nil;
                     NSString *packagePath = [WQPatchManager createPatchWithContainer:container
                                                                              bundleID:bundleID
@@ -5225,11 +5229,18 @@ static NSString *const kWQSearchSubfoldersPref = @"WQSearchSubfolders";
                                                                            isPrivate:NO
                                                                             password:patchPassword
                                                                               error:&error];
-                    if (packagePath.length) {
-                        wq_alert(strongSelf, @"Patch Created", WQVerbatim([NSString stringWithFormat:@"Saved to %@", packagePath]));
-                    } else {
-                        wq_alert(strongSelf, @"Patch Creation Failed", WQVerbatim(error.localizedDescription ?: @"Unknown error"));
-                    }
+                    NSString *resultTitle = packagePath.length
+                        ? @"Patch Created" : @"Patch Creation Failed";
+                    NSString *resultMessage = packagePath.length
+                        ? WQVerbatim([NSString stringWithFormat:@"Saved to %@", packagePath])
+                        : WQVerbatim(error.localizedDescription ?: @"Unknown error");
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        WQDirViewController *owner = weakOwner;
+                        if (!owner || !owner.isViewLoaded || !owner.view.window) return;
+                        UINavigationController *navigation = owner.navigationController;
+                        if (navigation && navigation.topViewController != owner) return;
+                        wq_alert(owner, resultTitle, resultMessage);
+                    });
                 })];
                 [strongSelf presentViewController:nameAlert animated:YES completion:nil];
             }]];
@@ -5888,6 +5899,8 @@ static NSString *const kSystemGroupRoot = @"/private/var/containers/Shared/Syste
 - (void)tryName
 {
     UIAlertController *alert = wq_alert_controller(@"Open System Group", nil, UIAlertControllerStyleAlert);
+    __weak typeof(self) weakSelf = self;
+    __weak UIAlertController *weakAlert = alert;
     [alert addTextFieldWithConfigurationHandler:^(UITextField *f) {
         f.text = @"systemgroup.com.apple.";
         f.autocapitalizationType = UITextAutocapitalizationTypeNone;
@@ -5895,15 +5908,18 @@ static NSString *const kSystemGroupRoot = @"/private/var/containers/Shared/Syste
     }];
     [alert addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
     [alert addAction:wq_alert_action(@"Open", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
-        NSString *name = alert.textFields.firstObject.text;
+        WQSystemGroupsViewController *strongSelf = weakSelf;
+        UIAlertController *strongAlert = weakAlert;
+        if (!strongSelf || !strongAlert) return;
+        NSString *name = strongAlert.textFields.firstObject.text;
         if (name.length == 0 || [name containsString:@"/"]) return;
         NSString *path = [kSystemGroupRoot stringByAppendingPathComponent:name];
         struct stat st;
         if (lstat(path.fileSystemRepresentation, &st) != 0) {
-            wq_alert(self, @"Not found", WQVerbatim(path));
+            wq_alert(strongSelf, @"Not found", WQVerbatim(path));
             return;
         }
-        [self.navigationController pushViewController:[[WQDirViewController alloc] initWithPath:path title:nil] animated:YES];
+        [strongSelf.navigationController pushViewController:[[WQDirViewController alloc] initWithPath:path title:nil] animated:YES];
     })];
     [self presentViewController:alert animated:YES completion:nil];
 }
@@ -10727,6 +10743,101 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
 
 @end
 
+static UIViewController *wq_patch_creation_alert_host(
+    WQInstalledViewController *owner,
+    BOOL *shouldRetry,
+    id<UIViewControllerTransitionCoordinator> *transitionCoordinator
+)
+{
+    *shouldRetry = NO;
+    *transitionCoordinator = nil;
+    if (!owner) return nil;
+
+    UIViewController *presented = owner.presentedViewController;
+    if (presented) {
+        if (![presented isKindOfClass:UINavigationController.class] ||
+            presented.presentingViewController != owner) {
+            id<UIViewControllerTransitionCoordinator> coordinator = presented.transitionCoordinator;
+            if (presented.isBeingPresented || presented.isBeingDismissed || coordinator) {
+                *shouldRetry = YES;
+                *transitionCoordinator = coordinator;
+            }
+            return nil;
+        }
+
+        UINavigationController *navigation = (UINavigationController *)presented;
+        UIViewController *visible = navigation.topViewController;
+        id<UIViewControllerTransitionCoordinator> coordinator =
+            presented.transitionCoordinator ?: visible.transitionCoordinator;
+        if (presented.isBeingPresented || presented.isBeingDismissed ||
+            visible.isBeingPresented || visible.isBeingDismissed || coordinator) {
+            *shouldRetry = YES;
+            *transitionCoordinator = coordinator;
+            return nil;
+        }
+        if (![visible isKindOfClass:WQPatchCreateViewController.class] ||
+            !visible.isViewLoaded || !visible.view.window) {
+            *shouldRetry = YES;
+            return nil;
+        }
+        return visible;
+    }
+
+    id<UIViewControllerTransitionCoordinator> coordinator = owner.transitionCoordinator;
+    if (owner.isBeingPresented || owner.isBeingDismissed || coordinator) {
+        *shouldRetry = YES;
+        *transitionCoordinator = coordinator;
+        return nil;
+    }
+    UINavigationController *ownerNavigation = owner.navigationController;
+    if (owner.isViewLoaded && owner.view.window &&
+        (!ownerNavigation || ownerNavigation.topViewController == owner)) {
+        return owner;
+    }
+    return nil;
+}
+
+static void wq_present_patch_creation_alert(
+    WQInstalledViewController *owner,
+    NSString *title,
+    NSString *message,
+    NSUInteger remainingAttempts
+)
+{
+    BOOL shouldRetry = NO;
+    id<UIViewControllerTransitionCoordinator> coordinator = nil;
+    UIViewController *host =
+        wq_patch_creation_alert_host(owner, &shouldRetry, &coordinator);
+    if (host) {
+        wq_alert(host, title, message);
+        return;
+    }
+    if (!shouldRetry || remainingAttempts == 0) {
+        wq_log(@"patch creation message not shown (%@): no stable visible presenter",
+               title ?: @"");
+        return;
+    }
+
+    __weak WQInstalledViewController *weakOwner = owner;
+    void (^retry)(void) = ^{
+        WQInstalledViewController *currentOwner = weakOwner;
+        if (currentOwner) {
+            wq_present_patch_creation_alert(
+                currentOwner, title, message, remainingAttempts - 1
+            );
+        }
+    };
+    if (coordinator &&
+        [coordinator animateAlongsideTransition:nil completion:
+            ^(id<UIViewControllerTransitionCoordinatorContext> __unused context) {
+                dispatch_async(dispatch_get_main_queue(), retry);
+            }]) {
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), retry);
+}
+
 @interface WQInstalledViewController ()
 - (void)showPatchRulesAtPath:(NSString *)path source:(UIView *)source;
 - (void)loadPatchRulesAtPath:(NSString *)path password:(NSString *)password source:(UIView *)source;
@@ -10964,14 +11075,20 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
             NSDictionary<NSString *, NSString *> *containers =
                 wq_patch_application_containers(bundleIDs, &targetFailure);
             if (!containers) {
-                wq_alert(form, @"App Not Available",
-                         WQVerbatim(targetFailure ?: @"An authorized application container is unavailable."));
+                wq_present_patch_creation_alert(
+                    strongSelf, @"App Not Available",
+                    WQVerbatim(targetFailure ?: @"An authorized application container is unavailable."),
+                    3
+                );
                 return;
             }
             for (NSString *container in containers.allValues) {
                 if (!wq_grant(container)) {
-                    wq_alert(form, @"Access Unavailable",
-                             @"WQ Files could not obtain authorized access to this container.");
+                    wq_present_patch_creation_alert(
+                        strongSelf, @"Access Unavailable",
+                        @"WQ Files could not obtain authorized access to this container.",
+                        3
+                    );
                     return;
                 }
             }
