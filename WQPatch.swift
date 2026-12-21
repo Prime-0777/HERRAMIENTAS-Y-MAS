@@ -2000,7 +2000,7 @@ enum WQPatchTransaction {
                 )
                 throw DirectoryRemovalFailure()
             }
-            journal.status = .restored
+            journal.status = Status.restored
             journal.restoreAttempts = (journal.restoreAttempts ?? []) + [
                 RestoreAttempt(attemptedAt: Date(), result: "restored")
             ]
@@ -2026,7 +2026,7 @@ enum WQPatchTransaction {
                     }
                     throw WQPatchError.recoveryRequired
                 }
-                journal.status = .applied
+                journal.status = Status.applied
                 journal.recoveryDirectoryName = nil
                 for index in journal.records.indices {
                     journal.records[index].recoveryFile = nil
@@ -3210,7 +3210,7 @@ enum WQPatchTransaction {
         let recoveryDirectory = transactionDirectory.appendingPathComponent(recoveryName, isDirectory: true)
         for record in journal.records {
             let recordLabel = "\(record.bundleID ?? journal.bundleID):\(record.relativePath)"
-            let root: URL = try restoreTraceStep(
+            let rootURL: URL = try restoreTraceStep(
                 "resolve rollback root \(recordLabel)",
                 operation: {
                     try root(for: record, journal: journal, roots: roots)
@@ -3225,7 +3225,7 @@ enum WQPatchTransaction {
             }
             let current = try SecurePatchFileSystem.readFile(
                 relativePath: record.relativePath,
-                root: root,
+                root: rootURL,
                 allowMissing: true
             )
             if let current {
@@ -3246,17 +3246,17 @@ enum WQPatchTransaction {
                 try SecurePatchFileSystem.atomicReplace(
                     restoredCurrent,
                     relativePath: record.relativePath,
-                    root: root,
+                    root: rootURL,
                     expectedCurrentDigest: current.map { WQPatchCodec.digest($0.data) },
                     expectedAbsent: current == nil,
                     expectedCurrentMode: current?.mode,
                     mode: record.recoveryMode ?? 0o600
                 )
             }
-            let restoredDigest = try SecurePatchFileSystem.digestFile(relativePath: record.relativePath, root: root)
+            let restoredDigest = try SecurePatchFileSystem.digestFile(relativePath: record.relativePath, root: rootURL)
             let restored = try SecurePatchFileSystem.readFile(
                 relativePath: record.relativePath,
-                root: root,
+                root: rootURL,
                 allowMissing: false
             )
             let digestMatches = restoredDigest == record.replacementDigest
