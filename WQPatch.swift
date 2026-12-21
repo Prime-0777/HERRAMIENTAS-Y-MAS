@@ -1100,6 +1100,15 @@ enum WQPatchTransaction {
 #endif
     }
 
+    private static func restoreTraceError(_ label: String, error: Error) {
+#if WQPATCH_TESTING
+        restoreTrace(
+            "\(label): type=\(String(reflecting: type(of: error))) " +
+                "description=\(String(describing: error))"
+        )
+#endif
+    }
+
     private static func identityDescription(_ identity: WQPatchDirectoryIdentity?) -> String {
         guard let identity else { return "nil" }
         return "\(identity.device):\(identity.inode)"
@@ -1696,7 +1705,7 @@ enum WQPatchTransaction {
             }
         } catch {
             let operationError = error
-            restoreTrace("RESTORE BODY ERROR: \(String(reflecting: operationError))")
+            restoreTraceError("RESTORE BODY ERROR", error: operationError)
             if let patchError = operationError as? WQPatchError {
                 switch patchError {
                 case .journalKeyMissing, .journalKeyAccessDenied, .journalKeychainFailure,
@@ -1720,7 +1729,7 @@ enum WQPatchTransaction {
                     }
                 }
             } catch {
-                restoreTrace("CONDITION FAIL: recording failed Restore attempt failed: \(String(reflecting: error))")
+                restoreTraceError("FAILED RESTORE ATTEMPT JOURNAL PERSISTENCE ERROR", error: error)
                 throw WQPatchError.recoveryRequired
             }
             throw operationError
@@ -1739,7 +1748,22 @@ enum WQPatchTransaction {
         afterDirectoryRemoval: ((Int) throws -> Void)?,
         fileManager: FileManager
     ) throws {
-        guard var journal = try restoreTraceStep(
+#if WQPATCH_TESTING
+        var lastCompletedRestoreStep = "restoreLocked entry"
+#endif
+        func restoreLockedStep<T>(
+            _ name: String,
+            enabled: Bool = true,
+            operation: () throws -> T
+        ) throws -> T {
+            let result = try restoreTraceStep(name, enabled: enabled, operation: operation)
+#if WQPATCH_TESTING
+            lastCompletedRestoreStep = name
+#endif
+            return result
+        }
+
+        guard var journal = try restoreLockedStep(
             "validate and load active journal",
             operation: { () throws -> Journal? in
                 try activeJournal(
@@ -1783,13 +1807,13 @@ enum WQPatchTransaction {
             )
             throw WQPatchError.restoreFailed
         }
-        let roots = try restoreTraceStep("validate container roots and fingerprints") {
+        let roots = try restoreLockedStep("validate container roots and fingerprints") {
             try rootsForJournal(journal, suppliedRoots: suppliedRoots, restoreDiagnostics: true)
         }
         restoreTrace("ROOTS: \(roots.map { "\($0.key)=\($0.value.path)" })")
         let transactionDirectory = journalURL(for: journal, backupRoot: backupRoot)
         if journal.schemaVersion < schemaVersion {
-            let legacyCreatedDirectoryTargets = try restoreTraceStep("validate legacy directory ownership") {
+            let legacyCreatedDirectoryTargets = try restoreLockedStep("validate legacy directory ownership") {
                 try directoryTargets(in: journal)
             }
             guard legacyCreatedDirectoryTargets.isEmpty else {
@@ -1801,7 +1825,7 @@ enum WQPatchTransaction {
         }
 
         if journal.status == .restoring {
-            try restoreTraceStep("recover interrupted Restore") {
+            try restoreLockedStep("recover interrupted Restore") {
                 try recoverInterruptedRestore(
                     journal: &journal,
                     transactionDirectory: transactionDirectory,
@@ -1810,7 +1834,7 @@ enum WQPatchTransaction {
             }
         }
         if journal.status == .prepared || journal.status == .applying {
-            try restoreTraceStep("rollback incomplete Apply") {
+            try restoreLockedStep("rollback incomplete Apply") {
                 try rollbackApply(
                     journal: &journal,
                     transactionDirectory: transactionDirectory,
@@ -1819,7 +1843,7 @@ enum WQPatchTransaction {
                 )
             }
             journal.status = .rolledBack
-            try restoreTraceStep("persist rolled-back journal") {
+            try restoreLockedStep("persist rolled-back journal") {
                 try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
             }
             return
@@ -1831,14 +1855,14 @@ enum WQPatchTransaction {
 
         for record in journal.records {
             let recordLabel = "\(record.bundleID ?? journal.bundleID):\(record.relativePath)"
-            let rootURL: URL = try restoreTraceStep("resolve target root \(recordLabel)") {
+            let rootURL: URL = try restoreLockedStep("resolve target root \(recordLabel)") {
                 try root(for: record, journal: journal, roots: roots)
             }
             traceFilesystemIdentity(
                 at: rootURL.appendingPathComponent(record.relativePath),
                 label: "target before Restore validation \(recordLabel)"
             )
-            let current = try restoreTraceStep("read current target \(recordLabel)") {
+            let current = try restoreLockedStep("read current target \(recordLabel)") {
                 try SecurePatchFileSystem.readFile(
                     relativePath: record.relativePath,
                     root: rootURL,
@@ -1865,7 +1889,7 @@ enum WQPatchTransaction {
                     restoreTrace("CONDITION FAIL: original target lacks backup name or digest \(recordLabel)")
                     throw WQPatchError.restoreFailed
                 }
-                let original = try restoreTraceStep("read original backup \(name)") {
+                let original = try restoreLockedStep("read original backup \(name)") {
                     try readSupportFile(name: name, directory: transactionDirectory)
                 }
                 let originalDigestMatches = WQPatchCodec.digest(original) == expected
@@ -1883,18 +1907,18 @@ enum WQPatchTransaction {
             "recovery-\(UUID().uuidString)",
             isDirectory: true
         )
-        try restoreTraceStep("create recovery directory") {
+        try restoreLockedStep("create recovery directory") {
             try fileManager.createDirectory(at: recoveryDirectory, withIntermediateDirectories: false)
         }
-        try restoreTraceStep("validate recovery directory") {
+        try restoreLockedStep("validate recovery directory") {
             try SecurePatchFileSystem.validateDirectory(recoveryDirectory)
         }
         for (index, record) in journal.records.enumerated() {
             let recordLabel = "\(record.bundleID ?? journal.bundleID):\(record.relativePath)"
-            let rootURL: URL = try restoreTraceStep("resolve recovery snapshot root \(recordLabel)") {
+            let rootURL: URL = try restoreLockedStep("resolve recovery snapshot root \(recordLabel)") {
                 try root(for: record, journal: journal, roots: roots)
             }
-            guard let current = try restoreTraceStep(
+            guard let current = try restoreLockedStep(
                 "read recovery snapshot target \(recordLabel)",
                 operation: {
                     try SecurePatchFileSystem.readFile(
@@ -1908,7 +1932,7 @@ enum WQPatchTransaction {
                 throw WQPatchError.restoreFailed
             }
             let recoveryName = "current-\(index).bin"
-            try restoreTraceStep("save recovery snapshot \(recoveryName)") {
+            try restoreLockedStep("save recovery snapshot \(recoveryName)") {
                 try writeSupportFile(current.data, name: recoveryName, directory: recoveryDirectory, mode: current.mode)
             }
             journal.records[index].recoveryFile = recoveryName
@@ -1916,17 +1940,17 @@ enum WQPatchTransaction {
         }
         journal.status = .restoring
         journal.recoveryDirectoryName = recoveryDirectory.lastPathComponent
-        try restoreTraceStep("persist restoring journal") {
+        try restoreLockedStep("persist restoring journal") {
             try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
         }
 
         do {
             for (index, record) in journal.records.enumerated().reversed() {
-                try restoreTraceStep("before-write hook record \(index)") {
+                try restoreLockedStep("before-write hook record \(index)") {
                     try beforeWrite?(index)
                 }
                 let recordLabel = "\(record.bundleID ?? journal.bundleID):\(record.relativePath)"
-                let rootURL: URL = try restoreTraceStep(
+                let rootURL: URL = try restoreLockedStep(
                     "resolve write root \(recordLabel)",
                     operation: {
                         try root(for: record, journal: journal, roots: roots)
@@ -1937,10 +1961,10 @@ enum WQPatchTransaction {
                         restoreTrace("CONDITION FAIL: original backup name missing for \(recordLabel)")
                         throw WQPatchError.restoreFailed
                     }
-                    let original = try restoreTraceStep("read restore payload \(backupName)") {
+                    let original = try restoreLockedStep("read restore payload \(backupName)") {
                         try readSupportFile(name: backupName, directory: transactionDirectory)
                     }
-                    try restoreTraceStep("atomically restore original file \(recordLabel)") {
+                    try restoreLockedStep("atomically restore original file \(recordLabel)") {
                         try SecurePatchFileSystem.atomicReplace(
                             original,
                             relativePath: record.relativePath,
@@ -1951,10 +1975,10 @@ enum WQPatchTransaction {
                             mode: record.originalMode ?? 0o600
                         )
                     }
-                    let restoredDigest = try restoreTraceStep("verify restored file digest \(recordLabel)") {
+                    let restoredDigest = try restoreLockedStep("verify restored file digest \(recordLabel)") {
                         try SecurePatchFileSystem.digestFile(relativePath: record.relativePath, root: rootURL)
                     }
-                    let restored = try restoreTraceStep("read restored file mode \(recordLabel)") {
+                    let restored = try restoreLockedStep("read restored file mode \(recordLabel)") {
                         try SecurePatchFileSystem.readFile(
                             relativePath: record.relativePath,
                             root: rootURL,
@@ -1977,7 +2001,7 @@ enum WQPatchTransaction {
                         throw WQPatchError.restoreFailed
                     }
                 } else {
-                    try restoreTraceStep("remove newly created target \(recordLabel)") {
+                    try restoreLockedStep("remove newly created target \(recordLabel)") {
                         try SecurePatchFileSystem.removeFile(
                             relativePath: record.relativePath,
                             root: rootURL,
@@ -1988,7 +2012,7 @@ enum WQPatchTransaction {
                 }
             }
             do {
-                try restoreTraceStep("validate directory plan and remove owned directories") {
+                try restoreLockedStep("validate directory plan and remove owned directories") {
                     try removeCreatedDirectories(
                         journal,
                         roots: roots,
@@ -1998,24 +2022,29 @@ enum WQPatchTransaction {
                     )
                 }
             } catch let directoryError {
-                restoreTrace(
-                    "DIRECTORY REMOVAL ERROR BEFORE WRAPPING: \(String(reflecting: directoryError))"
-                )
+                restoreTraceError("DIRECTORY REMOVAL ERROR BEFORE WRAPPING", error: directoryError)
                 throw DirectoryRemovalFailure()
             }
             journal.status = Status.restored
             journal.restoreAttempts = (journal.restoreAttempts ?? []) + [
                 RestoreAttempt(attemptedAt: Date(), result: "restored")
             ]
-            try restoreTraceStep("persist restored journal") {
+            try restoreLockedStep("persist restored journal") {
                 try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
             }
-            try? fileManager.removeItem(at: recoveryDirectory)
+            do {
+                try fileManager.removeItem(at: recoveryDirectory)
+            } catch {
+                restoreTraceError("RECOVERY DIRECTORY CLEANUP SECONDARY ERROR", error: error)
+            }
         } catch {
             let operationError = error
-            restoreTrace("RESTORE ROLLBACK REQUIRED AFTER: \(String(reflecting: operationError))")
+            restoreTraceError("RESTORE ORIGINAL ERROR BEFORE ROLLBACK", error: operationError)
+#if WQPATCH_TESTING
+            restoreTrace("LAST RESTORE STEP COMPLETED BEFORE FAILURE: \(lastCompletedRestoreStep)")
+#endif
             do {
-                try restoreTraceStep("rollback partial Restore") {
+                try restoreLockedStep("rollback partial Restore") {
                     try rollbackRestore(
                         journal: journal,
                         transactionDirectory: transactionDirectory,
@@ -2024,7 +2053,7 @@ enum WQPatchTransaction {
                 }
                 if operationError is DirectoryRemovalFailure {
                     restoreTrace("CONDITION: directory removal failed; retain restoring journal for recovery")
-                    try restoreTraceStep("persist journal after directory-removal failure") {
+                    try restoreLockedStep("persist journal after directory-removal failure") {
                         try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
                     }
                     throw WQPatchError.recoveryRequired
@@ -2035,12 +2064,19 @@ enum WQPatchTransaction {
                     journal.records[index].recoveryFile = nil
                     journal.records[index].recoveryMode = nil
                 }
-                try restoreTraceStep("persist journal after Restore rollback") {
+                try restoreLockedStep("persist journal after Restore rollback") {
                     try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
                 }
-                try? fileManager.removeItem(at: recoveryDirectory)
+                do {
+                    try fileManager.removeItem(at: recoveryDirectory)
+                } catch {
+                    restoreTraceError("RECOVERY DIRECTORY CLEANUP AFTER ROLLBACK SECONDARY ERROR", error: error)
+                }
             } catch {
-                restoreTrace("CONDITION FAIL: rollback/recovery persistence failed: \(String(reflecting: error))")
+                restoreTraceError("RESTORE ROLLBACK OR RECOVERY SECONDARY ERROR", error: error)
+#if WQPATCH_TESTING
+                restoreTrace("LAST RESTORE STEP COMPLETED BEFORE SECONDARY FAILURE: \(lastCompletedRestoreStep)")
+#endif
                 throw WQPatchError.recoveryRequired
             }
             throw operationError
@@ -3295,10 +3331,14 @@ enum WQPatchTransaction {
                 try writeJournal(&journal, to: transactionDirectory.appendingPathComponent(journalName))
             }
             if let recoveryName {
-                try? FileManager.default.removeItem(at: transactionDirectory.appendingPathComponent(recoveryName))
+                do {
+                    try FileManager.default.removeItem(at: transactionDirectory.appendingPathComponent(recoveryName))
+                } catch {
+                    restoreTraceError("INTERRUPTED RESTORE RECOVERY DIRECTORY CLEANUP ERROR", error: error)
+                }
             }
         } catch {
-            restoreTrace("INTERRUPTED RESTORE RECOVERY FAILED: \(String(reflecting: error))")
+            restoreTraceError("INTERRUPTED RESTORE RECOVERY SECONDARY ERROR", error: error)
             throw WQPatchError.recoveryRequired
         }
     }
