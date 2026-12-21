@@ -1073,8 +1073,10 @@ enum WQPatchInstallationState: String {
 enum WQPatchTransaction {
     private struct DirectoryRemovalFailure: Error {}
 
-    private static func restoreTrace(_ message: String) {
-        FileHandle.standardError.write(Data("RESTORE TRACE: \(message)\n".utf8))
+    private static func restoreTrace(_ message: @autoclosure () -> String) {
+#if WQPATCH_TESTING
+        FileHandle.standardError.write(Data("RESTORE TRACE: \(message())\n".utf8))
+#endif
     }
 
     private static func restoreTraceStep<T>(
@@ -1082,6 +1084,7 @@ enum WQPatchTransaction {
         enabled: Bool = true,
         operation: () throws -> T
     ) throws -> T {
+#if WQPATCH_TESTING
         guard enabled else { return try operation() }
         restoreTrace("STEP START: \(name)")
         do {
@@ -1092,6 +1095,9 @@ enum WQPatchTransaction {
             restoreTrace("STEP FAIL: \(name): \(String(reflecting: error))")
             throw error
         }
+#else
+        return try operation()
+#endif
     }
 
     private static func identityDescription(_ identity: WQPatchDirectoryIdentity?) -> String {
@@ -1100,6 +1106,7 @@ enum WQPatchTransaction {
     }
 
     private static func traceFilesystemIdentity(at url: URL, label: String) {
+#if WQPATCH_TESTING
         var info = stat()
         let result = url.path.withCString { lstat($0, &info) }
         guard result == 0 else {
@@ -1110,6 +1117,7 @@ enum WQPatchTransaction {
             "FILESYSTEM IDENTITY: \(label) path=\(url.path) " +
                 "device=\(info.st_dev) inode=\(info.st_ino) mode=\(info.st_mode) size=\(info.st_size)"
         )
+#endif
     }
 
     private enum Status: String, Codable {
@@ -1877,13 +1885,16 @@ enum WQPatchTransaction {
             let root = try restoreTraceStep("resolve recovery snapshot root \(recordLabel)") {
                 try root(for: record, journal: journal, roots: roots)
             }
-            guard let current = try restoreTraceStep("read recovery snapshot target \(recordLabel)") {
-                try SecurePatchFileSystem.readFile(
-                    relativePath: record.relativePath,
-                    root: root,
-                    allowMissing: false
-                )
-            } else {
+            guard let current = try restoreTraceStep(
+                "read recovery snapshot target \(recordLabel)",
+                operation: {
+                    try SecurePatchFileSystem.readFile(
+                        relativePath: record.relativePath,
+                        root: root,
+                        allowMissing: false
+                    )
+                }
+            ) else {
                 restoreTrace("CONDITION FAIL: target missing while snapshotting for recovery \(recordLabel)")
                 throw WQPatchError.restoreFailed
             }
@@ -1906,9 +1917,12 @@ enum WQPatchTransaction {
                     try beforeWrite?(index)
                 }
                 let recordLabel = "\(record.bundleID ?? journal.bundleID):\(record.relativePath)"
-                let root = try restoreTraceStep("resolve write root \(recordLabel)") {
-                    try root(for: record, journal: journal, roots: roots)
-                }
+                let root = try restoreTraceStep(
+                    "resolve write root \(recordLabel)",
+                    operation: {
+                        try root(for: record, journal: journal, roots: roots)
+                    }
+                )
                 if record.originalExisted {
                     guard let backupName = record.originalBackup else {
                         restoreTrace("CONDITION FAIL: original backup name missing for \(recordLabel)")
@@ -3190,9 +3204,12 @@ enum WQPatchTransaction {
         let recoveryDirectory = transactionDirectory.appendingPathComponent(recoveryName, isDirectory: true)
         for record in journal.records {
             let recordLabel = "\(record.bundleID ?? journal.bundleID):\(record.relativePath)"
-            let root = try restoreTraceStep("resolve rollback root \(recordLabel)") {
-                try root(for: record, journal: journal, roots: roots)
-            }
+            let root = try restoreTraceStep(
+                "resolve rollback root \(recordLabel)",
+                operation: {
+                    try root(for: record, journal: journal, roots: roots)
+                }
+            )
             guard let recoveryFile = record.recoveryFile else {
                 restoreTrace("CONDITION FAIL: interrupted Restore lacks recovery file for \(recordLabel)")
                 throw WQPatchError.recoveryRequired
