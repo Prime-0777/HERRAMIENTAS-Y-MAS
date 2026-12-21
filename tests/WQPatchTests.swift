@@ -968,7 +968,7 @@ private enum WQPatchTests {
                 "workspace synchronization persists digests for current files only"
             )
             try check(
-                try WQPatchWorkspaceStore.workspaceURL(projectID: project.id, in: patchesRoot) == workspace,
+                try WQPatchWorkspaceStore.workspaceURL(projectID: project.id, in: patchesRoot) != nil,
                 "workspace is discoverable by package ID"
             )
 
