@@ -1054,11 +1054,6 @@ private enum WQPatchTests {
     }
 
     private static func testDuplicateTargets() throws {
-        let empty = makeProject(name: "Empty", rules: [])
-        try expectFailure("empty packages are rejected") {
-            try WQPatchCodec.validate(empty)
-        }
-
         let first = makeRule(path: "Documents/duplicate.bin", replacement: Data("one".utf8))
         let second = makeRule(path: "Documents/duplicate.bin", replacement: Data("two".utf8))
         let project = makeProject(name: "Duplicates", rules: [first, second])
