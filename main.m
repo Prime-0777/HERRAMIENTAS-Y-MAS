@@ -10489,7 +10489,7 @@ static NSArray<NSString *> *wq_patch_application_bundle_identifiers(void)
     field.secureTextEntry = secure;
     field.delegate = self;
     field.autocapitalizationType = fieldTag == 1 ? UITextAutocapitalizationTypeWords : UITextAutocapitalizationTypeNone;
-    field.textContentType = secure ? UITextContentTypeNewPassword : UITextContentTypeNone;
+    field.textContentType = secure ? UITextContentTypeNewPassword : nil;
     [field addTarget:self action:@selector(updateTextField:) forControlEvents:UIControlEventEditingChanged];
     return cell;
 }
@@ -10681,8 +10681,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
 {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.row >= self.rules.count) return;
-    NSDictionary *rule = self.rules[indexPath.row];
+    if (indexPath.row < 0 || (NSUInteger)indexPath.row >= self.rules.count) return;
+    NSUInteger row = (NSUInteger)indexPath.row;
+    NSDictionary *rule = self.rules[row];
     NSString *state = rule[@"operationState"] ?: @"ready";
     BOOL canRestore = [state isEqualToString:@"restore_available"];
     if (!canRestore && ![state isEqualToString:@"ready"]) {
@@ -10700,11 +10701,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
                                      ^(UIAlertAction *__unused action) {
         WQPatchRulesViewController *strongSelf = weakSelf;
         if (!strongSelf || !strongSelf.operationHandler) return;
-        [strongSelf.operationHandler(rule, canRestore, strongSelf, ^(BOOL success) {
+        strongSelf.operationHandler(rule, canRestore, strongSelf, ^(BOOL success) {
             if (!success) return;
             NSMutableArray *rules = [strongSelf.rules mutableCopy];
             if ([rule[@"restoreOnly"] boolValue] && canRestore) {
-                [rules removeObjectAtIndex:indexPath.row];
+                [rules removeObjectAtIndex:row];
                 strongSelf.rules = rules;
                 [strongSelf.tableView deleteRowsAtIndexPaths:@[indexPath]
                                             withRowAnimation:UITableViewRowAnimationAutomatic];
@@ -10712,11 +10713,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
             }
             NSMutableDictionary *updated = [rule mutableCopy];
             updated[@"operationState"] = canRestore ? @"ready" : @"restore_available";
-            rules[indexPath.row] = updated;
+            rules[row] = updated;
             strongSelf.rules = rules;
             [strongSelf.tableView reloadRowsAtIndexPaths:@[indexPath]
                                         withRowAnimation:UITableViewRowAnimationAutomatic];
-        }];
+        });
     })];
     [sheet addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
     sheet.popoverPresentationController.sourceView = [tableView cellForRowAtIndexPath:indexPath] ?: self.view;
@@ -11095,7 +11096,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
     }
     NSDictionary *summary = [WQPatchManager inspectPatchWithPath:copy];
     if (!summary) {
-        [WQPatchManager deletePatchWithPath:copy error:nil];
+        NSError *cleanupError = nil;
+        if (![WQPatchManager deletePatchWithPath:copy error:&cleanupError]) {
+            wq_log(@"patch: failed to remove invalid imported package %@: %@",
+                   copy, cleanupError.localizedDescription ?: @"Unknown error");
+        }
         wq_alert(self, @"Import Failed", @"Invalid or unsupported patch package.");
         return;
     }
@@ -11105,7 +11110,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
         field.secureTextEntry = YES;
     }];
     [password addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, ^(UIAlertAction *__unused a) {
-        [WQPatchManager deletePatchWithPath:copy error:nil];
+        NSError *cleanupError = nil;
+        if (![WQPatchManager deletePatchWithPath:copy error:&cleanupError]) {
+            wq_log(@"patch: failed to remove cancelled imported package %@: %@",
+                   copy, cleanupError.localizedDescription ?: @"Unknown error");
+        }
     })];
     __weak UIAlertController *weakPassword = password;
     [password addAction:wq_alert_action(@"Import", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
@@ -11115,7 +11124,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
             [self reloadPatches];
             wq_alert(self, @"Patch Imported", copy.lastPathComponent);
         } else {
-            [WQPatchManager deletePatchWithPath:copy error:nil];
+            NSError *cleanupError = nil;
+            if (![WQPatchManager deletePatchWithPath:copy error:&cleanupError]) {
+                wq_log(@"patch: failed to remove rejected imported package %@: %@",
+                       copy, cleanupError.localizedDescription ?: @"Unknown error");
+            }
             wq_alert(self, @"Import Failed", WQVerbatim(validateError.localizedDescription ?: @"Invalid password."));
         }
     })];
