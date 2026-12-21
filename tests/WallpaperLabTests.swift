@@ -237,7 +237,7 @@ with zipfile.ZipFile(sys.argv[1], "w") as z:
                 isDirectory: true
             )
             try FileManager.default.createDirectory(at: descriptorDirectory, withIntermediateDirectories: true)
-            let customName = "1234-EF0A-1234"
+            let customName = "12345678-1234-4ABC-8DEF-1234567890AB"
             let customDirectory = descriptorDirectory.appendingPathComponent(
                 customName,
                 isDirectory: true
