@@ -302,21 +302,31 @@ class DeclaredTypeTests(unittest.TestCase):
             "Compile and run strict WQPatch Swift tests",
             "Compile wallpaper ZIP dependency",
             "Compile and run WallpaperLab tests",
-            "Build and verify iOS app without an IPA",
-            "Verify built app",
+            "Build iOS IPA",
+            "Upload iOS IPA",
         )
         positions = [workflow.index(step) for step in ordered_steps]
         self.assertEqual(positions, sorted(positions))
-        self.assertIn('WQ_VALIDATE_ONLY: "1"', workflow)
+        build_step_start = workflow.index("      - name: Build iOS IPA")
+        upload_step_start = workflow.index("      - name: Upload iOS IPA")
+        build_step = workflow[build_step_start:upload_step_start]
+        self.assertIn('WQ_SKIP_PREFLIGHT: "1"', build_step)
+        self.assertIn('WQ_VALIDATE_ONLY: "0"', build_step)
+        self.assertIn("run: bash build.sh", build_step)
+        upload_step = workflow[upload_step_start:]
+        self.assertIn("uses: actions/upload-artifact@v4", upload_step)
+        self.assertIn("name: WQ-Files-IPA", upload_step)
+        self.assertIn("path: WQ Files 3105.ipa", upload_step)
+        self.assertIn("if-no-files-found: error", upload_step)
+        self.assertIn("retention-days: 14", upload_step)
         self.assertIn("actions/setup-python@v5", workflow)
         self.assertIn('python-version: "3.12"', workflow)
-        self.assertIn("WQ_VALIDATION_APP_PATH: \".work/build/WQFiles.app\"", workflow)
+        self.assertNotIn("WQ_VALIDATION_APP_PATH", workflow)
         for forbidden in (
             "IOS_CERTIFICATE_P12_BASE64",
             "IOS_PROVISIONING_PROFILE_BASE64",
             "WQ_CODESIGN_IDENTITY",
             "WQ_PROVISIONING_PROFILE_PATH",
-            "actions/upload-artifact",
             "WQ-Files-3105-IPA",
             "codesign",
         ):
