@@ -111,20 +111,17 @@ jobs:
             -o .work/build/WallpaperLabTests
           .work/build/WallpaperLabTests
 
-      - name: Build and verify iOS app without an IPA
+      - name: Build iOS IPA
         shell: bash
         env:
           WQ_SKIP_PREFLIGHT: "1"
-          WQ_VALIDATE_ONLY: "1"
-          WQ_VALIDATION_APP_PATH: ".work/build/WQFiles.app"
+          WQ_VALIDATE_ONLY: "0"
         run: bash build.sh
 
-      - name: Verify built app
-        shell: bash
-        run: |
-          set -euo pipefail
-          APP=".work/build/WQFiles.app"
-          test -x "$APP/WQFiles"
-          test -f "$APP/Info.plist"
-          test -f "$APP/Metadata.appintents/extract.actionsdata"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist")" = "15.0"
+      - name: Upload iOS IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: WQ-Files-IPA
+          path: WQ Files 3105.ipa
+          if-no-files-found: error
+          retention-days: 14
