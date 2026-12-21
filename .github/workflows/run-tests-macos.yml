@@ -1,0 +1,21 @@
+﻿name: WQPatch Tests macOS
+
+on:
+  workflow_dispatch:
+
+jobs:
+  tests:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Apple tools
+        run: |
+          xcode-select -p
+          xcrun --version
+          swift --version
+
+      - name: Run WQPatch tests
+        run: bash tests/run_all_tests.sh

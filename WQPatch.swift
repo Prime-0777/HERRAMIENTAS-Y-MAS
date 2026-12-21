@@ -4453,44 +4453,172 @@ private enum SecurePatchFileSystem {
         }
     }
 
+    private static func traceSupportFileRead(_ message: @autoclosure () -> String) {
+#if WQPATCH_TESTING
+        FileHandle.standardError.write(Data("SUPPORT FILE READ: \(message())\n".utf8))
+#endif
+    }
+
     static func readSupportFile(
         name: String,
         directory: URL,
         maximumBytes: Int? = nil
     ) throws -> FileSnapshot {
-        guard isSafeSupportName(name) else { throw WQPatchError.recoveryRequired }
+        guard isSafeSupportName(name) else {
+            traceSupportFileRead("file=\(name) check=safe-name failed")
+            throw WQPatchError.recoveryRequired
+        }
+
         let directoryFD = open(directory.path, directoryFlags)
+#if WQPATCH_TESTING
+        let directoryOpenErrno = errno
+        if directoryFD < 0 {
+            traceSupportFileRead("file=\(name) operation=open(directory.path) errno=\(directoryOpenErrno)")
+        } else {
+            traceSupportFileRead("file=\(name) operation=open(directory.path) passed")
+        }
+#endif
         guard directoryFD >= 0 else { throw WQPatchError.recoveryRequired }
         defer { close(directoryFD) }
 
         var info = stat()
-        let status = name.withCString { fstatat(directoryFD, $0, &info, AT_SYMLINK_NOFOLLOW) }
+#if WQPATCH_TESTING
+        var fstatatErrno: Int32 = 0
+#endif
+        let status = name.withCString { namePointer in
+            let result = fstatat(directoryFD, namePointer, &info, AT_SYMLINK_NOFOLLOW)
+#if WQPATCH_TESTING
+            fstatatErrno = errno
+#endif
+            return result
+        }
+#if WQPATCH_TESTING
+        if status != 0 {
+            traceSupportFileRead("file=\(name) operation=fstatat errno=\(fstatatErrno)")
+        } else {
+            traceSupportFileRead(
+                "file=\(name) operation=fstatat passed device=\(info.st_dev) inode=\(info.st_ino) " +
+                    "size=\(info.st_size) mode=\(info.st_mode)"
+            )
+        }
+#endif
         guard status == 0,
               info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
+#if WQPATCH_TESTING
+            if status == 0 {
+                traceSupportFileRead("file=\(name) check=fstatat-regular-file failed mode=\(info.st_mode)")
+            }
+#endif
             throw WQPatchError.recoveryRequired
         }
-        let fd = name.withCString { openat(directoryFD, $0, readFlags) }
+
+#if WQPATCH_TESTING
+        var openatErrno: Int32 = 0
+#endif
+        let fd = name.withCString { namePointer in
+            let result = openat(directoryFD, namePointer, readFlags)
+#if WQPATCH_TESTING
+            openatErrno = errno
+#endif
+            return result
+        }
+#if WQPATCH_TESTING
+        if fd < 0 {
+            traceSupportFileRead("file=\(name) operation=openat errno=\(openatErrno)")
+        } else {
+            traceSupportFileRead("file=\(name) operation=openat passed")
+        }
+#endif
         guard fd >= 0 else { throw WQPatchError.recoveryRequired }
         defer { close(fd) }
+
         var opened = stat()
-        guard fstat(fd, &opened) == 0,
-              opened.st_dev == info.st_dev,
-              opened.st_ino == info.st_ino,
-              opened.st_size >= 0,
-              maximumBytes.map({ opened.st_size <= off_t($0) }) ?? true else {
+        let openedStatus = fstat(fd, &opened)
+#if WQPATCH_TESTING
+        let openedErrno = errno
+        if openedStatus != 0 {
+            traceSupportFileRead("file=\(name) operation=fstat(after open) errno=\(openedErrno)")
+        }
+#endif
+        let openedDeviceMatches = opened.st_dev == info.st_dev
+        let openedInodeMatches = opened.st_ino == info.st_ino
+        let openedSizeIsValid = opened.st_size >= 0
+        let openedSizeWithinLimit = maximumBytes.map({ opened.st_size <= off_t($0) }) ?? true
+#if WQPATCH_TESTING
+        if openedStatus == 0 {
+            traceSupportFileRead(
+                "file=\(name) check=opened-identity deviceMatches=\(openedDeviceMatches) " +
+                    "listedDevice=\(info.st_dev) openedDevice=\(opened.st_dev) " +
+                    "inodeMatches=\(openedInodeMatches) listedInode=\(info.st_ino) openedInode=\(opened.st_ino)"
+            )
+            traceSupportFileRead(
+                "file=\(name) check=opened-size nonnegative=\(openedSizeIsValid) withinLimit=\(openedSizeWithinLimit) " +
+                    "size=\(opened.st_size) maximum=\(String(describing: maximumBytes))"
+            )
+        }
+#endif
+        guard openedStatus == 0,
+              openedDeviceMatches,
+              openedInodeMatches,
+              openedSizeIsValid,
+              openedSizeWithinLimit else {
             if maximumBytes != nil && opened.st_size > off_t(maximumBytes ?? 0) {
                 throw WQPatchError.journalTooLarge
             }
             throw WQPatchError.recoveryRequired
         }
-        let data = try readAll(fd, maximumBytes: maximumBytes)
+
+        traceSupportFileRead("file=\(name) operation=readAll start")
+        let data: Data
+        do {
+            data = try readAll(fd, maximumBytes: maximumBytes, diagnosticFileName: name)
+        } catch {
+            traceSupportFileRead(
+                "file=\(name) operation=readAll failed type=\(String(reflecting: type(of: error))) " +
+                    "description=\(String(describing: error))"
+            )
+            throw error
+        }
+        traceSupportFileRead("file=\(name) operation=readAll passed bytes=\(data.count)")
+
         var after = stat()
-        guard fstat(fd, &after) == 0,
-              after.st_dev == opened.st_dev,
-              after.st_ino == opened.st_ino,
-              after.st_size == opened.st_size,
-              after.st_mtimespec.tv_sec == opened.st_mtimespec.tv_sec,
-              after.st_mtimespec.tv_nsec == opened.st_mtimespec.tv_nsec else {
+        let afterStatus = fstat(fd, &after)
+#if WQPATCH_TESTING
+        let afterErrno = errno
+        if afterStatus != 0 {
+            traceSupportFileRead("file=\(name) operation=fstat(after read) errno=\(afterErrno)")
+        }
+#endif
+        let afterDeviceMatches = after.st_dev == opened.st_dev
+        let afterInodeMatches = after.st_ino == opened.st_ino
+        let afterSizeMatches = after.st_size == opened.st_size
+        let afterModificationSecondsMatch = after.st_mtimespec.tv_sec == opened.st_mtimespec.tv_sec
+        let afterModificationNanosecondsMatch = after.st_mtimespec.tv_nsec == opened.st_mtimespec.tv_nsec
+#if WQPATCH_TESTING
+        if afterStatus == 0 {
+            traceSupportFileRead(
+                "file=\(name) check=post-read-identity deviceMatches=\(afterDeviceMatches) " +
+                    "openedDevice=\(opened.st_dev) afterDevice=\(after.st_dev) " +
+                    "inodeMatches=\(afterInodeMatches) openedInode=\(opened.st_ino) afterInode=\(after.st_ino)"
+            )
+            traceSupportFileRead(
+                "file=\(name) check=post-read-size matches=\(afterSizeMatches) " +
+                    "openedSize=\(opened.st_size) afterSize=\(after.st_size)"
+            )
+            traceSupportFileRead(
+                "file=\(name) check=post-read-modification secondsMatch=\(afterModificationSecondsMatch) " +
+                    "nanosecondsMatch=\(afterModificationNanosecondsMatch) " +
+                    "opened=\(opened.st_mtimespec.tv_sec).\(opened.st_mtimespec.tv_nsec) " +
+                    "after=\(after.st_mtimespec.tv_sec).\(after.st_mtimespec.tv_nsec)"
+            )
+        }
+#endif
+        guard afterStatus == 0,
+              afterDeviceMatches,
+              afterInodeMatches,
+              afterSizeMatches,
+              afterModificationSecondsMatch,
+              afterModificationNanosecondsMatch else {
             throw WQPatchError.recoveryRequired
         }
         return FileSnapshot(data: data, mode: UInt16(opened.st_mode & 0o7777))
@@ -5057,17 +5185,38 @@ private enum SecurePatchFileSystem {
         }
     }
 
-    private static func readAll(_ fd: Int32, maximumBytes: Int? = nil) throws -> Data {
+    private static func readAll(
+        _ fd: Int32,
+        maximumBytes: Int? = nil,
+        diagnosticFileName: String? = nil
+    ) throws -> Data {
         var result = Data()
         var buffer = [UInt8](repeating: 0, count: 64 * 1_024)
         while true {
+#if WQPATCH_TESTING
+            var readErrno: Int32 = 0
+#endif
             let count = buffer.withUnsafeMutableBytes { bytes -> Int in
                 guard let baseAddress = bytes.baseAddress else { return 0 }
-                return Darwin.read(fd, baseAddress, bytes.count)
+                let result = Darwin.read(fd, baseAddress, bytes.count)
+#if WQPATCH_TESTING
+                readErrno = errno
+#endif
+                return result
             }
             if count == 0 { return result }
             if count < 0 {
+#if WQPATCH_TESTING
+                if let diagnosticFileName {
+                    traceSupportFileRead(
+                        "file=\(diagnosticFileName) operation=readAll/read errno=\(readErrno) " +
+                            "retry=\(readErrno == EINTR)"
+                    )
+                }
+                if readErrno == EINTR { continue }
+#else
                 if errno == EINTR { continue }
+#endif
                 throw WQPatchError.applyFailed
             }
             if let maximumBytes {
