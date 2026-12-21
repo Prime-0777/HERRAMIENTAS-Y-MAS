@@ -2346,6 +2346,7 @@ private enum WQPatchTests {
                 "content differing from both patch and original reports modified"
             )
             try Data("patched-second".utf8).write(to: secondTarget, options: .atomic)
+            try Data("patched-first".utf8).write(to: firstTarget, options: .atomic)
             try WQPatchTransaction.restore(
                 projectID: project.id,
                 containerRoot: root,
