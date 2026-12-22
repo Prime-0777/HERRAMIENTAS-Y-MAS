@@ -663,7 +663,10 @@ class DeclaredTypeTests(unittest.TestCase):
             patch,
         )
         self.assertIn("quarantineName(for: entry.identity)", patch)
-        self.assertIn("swiftc -D WQPATCH_TESTING -swift-version 5 -warnings-as-errors", runner)
+        self.assertIn(
+            "swiftc -parse-as-library -D WQPATCH_TESTING -swift-version 5 -warnings-as-errors",
+            runner,
+        )
 
     def test_apps_manager_backups_are_imported_as_zip(self):
         # Import as Backup's picker offers ZIPs; an .adbk is one (issue #19).
