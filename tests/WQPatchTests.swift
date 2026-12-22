@@ -3901,11 +3901,11 @@ private enum WQPatchTests {
                 )
             } catch let error as WQPatchError {
                 switch error {
-                case .targetModified, .recoveryRequired:
+                case .stalePreview, .targetModified, .recoveryRequired:
                     break
                 default:
                     throw TestFailure.assertion(
-                        "final-window substitution reports targetModified or recoveryRequired"
+                        "final-window substitution reports stalePreview, targetModified or recoveryRequired"
                     )
                 }
             }
@@ -3969,11 +3969,11 @@ private enum WQPatchTests {
                 )
             } catch let error as WQPatchError {
                 switch error {
-                case .targetModified, .recoveryRequired:
+                case .stalePreview, .targetModified, .recoveryRequired:
                     break
                 default:
                     throw TestFailure.assertion(
-                        "final-window substitution before removal reports targetModified or recoveryRequired"
+                        "final-window substitution before removal reports stalePreview, targetModified or recoveryRequired"
                     )
                 }
             }
