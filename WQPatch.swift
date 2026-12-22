@@ -1854,7 +1854,8 @@ enum WQPatchTransaction {
     private static func decodePreviewToken<Receipt: Codable>(
         _ token: String,
         kind: String,
-        backupRoot: URL
+        backupRoot: URL,
+        consumeNonce: Bool = true
     ) throws -> Receipt {
         guard let data = Data(base64Encoded: token),
               data.count <= 512 * 1024,
@@ -1903,11 +1904,13 @@ enum WQPatchTransaction {
         ) else {
             throw WQPatchError.stalePreview
         }
-        try consumePreviewNonce(
-            envelope.nonce,
-            expiresAtMilliseconds: expiresAtMilliseconds,
-            backupRoot: backupRoot
-        )
+        if consumeNonce {
+            try consumePreviewNonce(
+                envelope.nonce,
+                expiresAtMilliseconds: expiresAtMilliseconds,
+                backupRoot: backupRoot
+            )
+        }
         return receipt
     }
 
@@ -2484,25 +2487,36 @@ enum WQPatchTransaction {
         afterDirectoryRemoval: ((Int) throws -> Void)? = nil,
         fileManager: FileManager = .default
     ) throws {
-        let bundleIDs = try restoreTraceStep("resolve bundle ID for single-root Restore") {
-            try SecurePatchFileSystem.withTransactionLock(at: backupRoot) {
-                guard let journal = try restoreTraceStep(
-                    "load active journal for bundle resolution",
-                    operation: { () throws -> Journal? in
-                        try activeJournal(
-                            projectID: projectID,
-                            sourceRuleID: sourceRuleID,
-                            backupRoot: backupRoot,
-                            fileManager: fileManager,
-                            restoreDiagnostics: true
-                        )
+        let bundleIDs: [String]
+        if let previewToken {
+            bundleIDs = try restorePreviewReceiptFromToken(
+                previewToken,
+                projectID: projectID,
+                transactionID: transactionID,
+                allowChangedTargets: allowChangedTargets,
+                backupRoot: backupRoot
+            ).roots.map(\.bundleID)
+        } else {
+            bundleIDs = try restoreTraceStep("resolve bundle ID for single-root Restore") {
+                try SecurePatchFileSystem.withTransactionLock(at: backupRoot) {
+                    guard let journal = try restoreTraceStep(
+                        "load active journal for bundle resolution",
+                        operation: { () throws -> Journal? in
+                            try activeJournal(
+                                projectID: projectID,
+                                sourceRuleID: sourceRuleID,
+                                backupRoot: backupRoot,
+                                fileManager: fileManager,
+                                restoreDiagnostics: true
+                            )
+                        }
+                    ) else {
+                        restoreTrace("CONDITION FAIL: no active journal for project \(projectID)")
+                        throw WQPatchError.restoreFailed
                     }
-                ) else {
-                    restoreTrace("CONDITION FAIL: no active journal for project \(projectID)")
-                    throw WQPatchError.restoreFailed
-                }
-                return try restoreTraceStep("derive journal bundle identifiers") {
-                    try journalBundleIdentifiers(journal)
+                    return try restoreTraceStep("derive journal bundle identifiers") {
+                        try journalBundleIdentifiers(journal)
+                    }
                 }
             }
         }
@@ -2636,6 +2650,19 @@ enum WQPatchTransaction {
             return result
         }
 
+        let expectedPreviewReceipt: RestorePreviewReceipt?
+        if let previewToken {
+            expectedPreviewReceipt = try restorePreviewReceiptFromToken(
+                previewToken,
+                projectID: projectID,
+                transactionID: transactionID,
+                allowChangedTargets: allowChangedTargets,
+                backupRoot: backupRoot
+            )
+        } else {
+            expectedPreviewReceipt = nil
+        }
+
         let loadedJournal: Journal?
         do {
             loadedJournal = try restoreLockedStep(
@@ -2651,11 +2678,17 @@ enum WQPatchTransaction {
                 }
             )
         } catch let error as WQPatchError {
-            if previewToken != nil {
+            if let expectedPreviewReceipt {
                 switch error {
                 case .journalCorrupt, .journalTooLarge, .journalStructureInvalid,
                      .restoreFailed, .recoveryRequired, .targetModified:
-                    throw WQPatchError.stalePreview
+                    let journalMatchesPreview = try restorePreviewJournalMatches(
+                        expectedPreviewReceipt,
+                        backupRoot: backupRoot
+                    )
+                    if !journalMatchesPreview {
+                        throw WQPatchError.stalePreview
+                    }
                 default:
                     break
                 }
@@ -2664,6 +2697,15 @@ enum WQPatchTransaction {
         }
         guard var journal = loadedJournal else {
             restoreTrace("CONDITION FAIL: active journal not found")
+            if let expectedPreviewReceipt {
+                let journalMatchesPreview = try restorePreviewJournalMatches(
+                    expectedPreviewReceipt,
+                    backupRoot: backupRoot
+                )
+                if !journalMatchesPreview {
+                    throw WQPatchError.stalePreview
+                }
+            }
             throw WQPatchError.restoreFailed
         }
 #if WQPATCH_TESTING
@@ -4535,6 +4577,62 @@ enum WQPatchTransaction {
         }
         try validateRootSnapshots(receipt.roots, expectedBundleIDs: expectedBundleIDs)
         return receipt
+    }
+
+    private static func restorePreviewReceiptFromToken(
+        _ token: String,
+        projectID: UUID,
+        transactionID: UUID?,
+        allowChangedTargets: Bool,
+        backupRoot: URL
+    ) throws -> RestorePreviewReceipt {
+        // This preflight only reads the authenticated receipt. The nonce is
+        // consumed later by decodeRestorePreviewToken during Restore.
+        let receipt: RestorePreviewReceipt = try decodePreviewToken(
+            token,
+            kind: "restore",
+            backupRoot: backupRoot,
+            consumeNonce: false
+        )
+        let bundleIDs = receipt.roots.map(\.bundleID)
+        guard receipt.projectID == projectID,
+              transactionID == nil || receipt.transactionID == transactionID,
+              receipt.allowChangedTargets == allowChangedTargets,
+              !bundleIDs.isEmpty,
+              Set(bundleIDs).count == bundleIDs.count,
+              Set(receipt.targets.map(\.key)).count == receipt.targets.count,
+              Set(receipt.backups.map(\.name)).count == receipt.backups.count else {
+            throw WQPatchError.stalePreview
+        }
+        try validateRootSnapshots(receipt.roots, expectedBundleIDs: bundleIDs)
+        return receipt
+    }
+
+    private static func restorePreviewJournalMatches(
+        _ receipt: RestorePreviewReceipt,
+        backupRoot: URL
+    ) throws -> Bool {
+        let transactionDirectory = backupRoot
+            .appendingPathComponent(receipt.projectID.uuidString, isDirectory: true)
+            .appendingPathComponent(receipt.transactionID.uuidString, isDirectory: true)
+        let snapshot: SecurePatchFileSystem.FileSnapshot
+        do {
+            snapshot = try SecurePatchFileSystem.readSupportFile(
+                name: journalName,
+                directory: transactionDirectory,
+                maximumBytes: maximumJournalBytes,
+                expectedDirectoryIdentity: receipt.transactionDirectoryIdentity
+            )
+        } catch let error as WQPatchError {
+            switch error {
+            case .journalTooLarge, .recoveryRequired:
+                return false
+            default:
+                throw error
+            }
+        }
+        return snapshot.identity == receipt.journalIdentity
+            && WQPatchCodec.digest(snapshot.data) == receipt.journalDigest
     }
 
     private static func readLegacy3105RestoreState(
@@ -7529,7 +7627,8 @@ enum SecurePatchFileSystem {
     static func readSupportFile(
         name: String,
         directory: URL,
-        maximumBytes: Int? = nil
+        maximumBytes: Int? = nil,
+        expectedDirectoryIdentity: WQPatchDirectoryIdentity? = nil
     ) throws -> FileSnapshot {
         guard isSafeSupportName(name) else {
             traceSupportFileRead("file=\(name) check=safe-name failed")
@@ -7547,6 +7646,17 @@ enum SecurePatchFileSystem {
 #endif
         guard directoryFD >= 0 else { throw WQPatchError.recoveryRequired }
         defer { close(directoryFD) }
+        if let expectedDirectoryIdentity {
+            var directoryInfo = stat()
+            guard fstat(directoryFD, &directoryInfo) == 0,
+                  directoryInfo.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR),
+                  WQPatchDirectoryIdentity(
+                      device: UInt64(directoryInfo.st_dev),
+                      inode: UInt64(directoryInfo.st_ino)
+                  ) == expectedDirectoryIdentity else {
+                throw WQPatchError.recoveryRequired
+            }
+        }
 
         var info = stat()
 #if WQPATCH_TESTING

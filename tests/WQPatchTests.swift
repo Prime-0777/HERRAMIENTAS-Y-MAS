@@ -3135,12 +3135,17 @@ private enum WQPatchTests {
                     backupRoot: corruptBackups
                 )
             }
-            try expectFailure("corrupt journal cannot trigger unsafe restoration") {
+            do {
                 try WQPatchTransaction.restore(
                     projectID: corruptProject.id,
                     containerRoot: corruptRoot,
                     backupRoot: corruptBackups
                 )
+                throw TestFailure.assertion("a pre-existing corrupt journal remains an integrity error")
+            } catch let error as WQPatchError {
+                guard case .journalCorrupt = error else {
+                    throw TestFailure.assertion("pre-existing journal corruption is not a stale preview")
+                }
             }
             try check(
                 try Data(contentsOf: corruptRoot.appendingPathComponent("Documents/file.bin")) == Data("new".utf8),
