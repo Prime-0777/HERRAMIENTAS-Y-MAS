@@ -1490,6 +1490,9 @@ enum WQPatchTransaction {
     static var testBeforeFinalReplace: (() throws -> Void)?
     static var testAfterLegacyMigrationJournalWrite: (() -> Void)?
     static var testBeforeUnlinkVerified: ((Int32, String) -> Void)?
+    static var testBeforeQuarantineRestoreRead: ((Int32, String) throws -> Void)?
+    static var testBeforeQuarantineRestoreStageMove: ((Int32, String) throws -> Void)?
+    static var testBeforeQuarantineRestoreInstall: ((Int32, Int32, String, String) throws -> Void)?
     static var testNextDirectorySyncError: Int32?
     static var testBeforeDirectoryRename: ((Int32, String, String) throws -> Void)?
     static var testAfterDirectoryRename: ((Int32, String, String) throws -> Void)?
@@ -6615,6 +6618,14 @@ enum SecurePatchFileSystem {
         let identity: WQPatchFileIdentity
     }
 
+    private struct OpenedFileSnapshot {
+        let descriptor: Int32
+        let snapshot: FileSnapshot
+        let size: Int64
+        let modificationTimeSeconds: Int64
+        let modificationTimeNanoseconds: Int64
+    }
+
     private static let directoryFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
     private static let readFlags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW
 
@@ -6811,12 +6822,13 @@ enum SecurePatchFileSystem {
     // below (same quarantine idea as removeEmptyDirectories) never destroys
     // an unverified name: the leaf is first moved, with RENAME_EXCL, to a
     // unique quarantine name and verified there; only that verified inode
-    // is unlinked. A mismatch is renamed back with RENAME_EXCL; if another
-    // leaf appeared meanwhile, the quarantine is left intact and
-    // recoveryRequired is thrown instead of deleting foreign content.
-    // Crash windows: leaf absent with a .wqpatch-replace-* quarantine
-    // present means the verified original is preserved in the quarantine and
-    // the operation must be treated as recoveryRequired, never as success.
+    // is unlinked. A mismatch is moved to a mode-0700 staging directory and
+    // verified again before installation. RENAME_EXCL protects the target,
+    // but does not bind the source name to a previously verified inode.
+    // Crash windows with .wqpatch-replace-* or .wqpatch-restore-* artifacts
+    // require recovery and must never be treated as success.
+    // Darwin has no inode-conditioned rename: the final source-name race
+    // remains detectable by post-install verification, but cannot be atomic.
     private static func renameExclusively(parent: Int32, from: String, to: String) -> Int32 {
         renameExclusively(fromParent: parent, from: from, toParent: parent, to: to)
     }
@@ -6925,33 +6937,176 @@ enum SecurePatchFileSystem {
         expectedDigest: Data,
         expectedMode: UInt16
     ) -> Bool {
+        guard !quarantine.isEmpty, !leaf.isEmpty,
+              !quarantine.contains("/"), !leaf.contains("/"),
+              !quarantine.contains("\\"), !leaf.contains("\\") else {
+            return false
+        }
         guard fileIdentityAt(parent: parent, name: quarantine) == identity else { return false }
-        let beforeMove: FileSnapshot
+#if WQPATCH_TESTING
         do {
-            guard let snapshot = try readAt(parent: parent, leaf: quarantine),
-                  snapshot.identity == identity,
-                  snapshot.mode == expectedMode,
-                  WQPatchCodec.digest(snapshot.data) == expectedDigest else {
-                return false
-            }
-            beforeMove = snapshot
+            try WQPatchTransaction.testBeforeQuarantineRestoreRead?(parent, quarantine)
         } catch {
             return false
         }
-        guard renameExclusively(parent: parent, from: quarantine, to: leaf) == 0,
-              fileIdentityAt(parent: parent, name: leaf) == beforeMove.identity else {
-            return false
-        }
+#endif
+        let verified: OpenedFileSnapshot
         do {
-            guard let restored = try readAt(parent: parent, leaf: leaf),
-                  restored.identity == identity,
-                  restored.mode == expectedMode,
-                  WQPatchCodec.digest(restored.data) == expectedDigest else {
+            guard let opened = try openSnapshotAt(parent: parent, leaf: quarantine) else {
                 return false
             }
+            guard opened.snapshot.identity == identity,
+                  opened.snapshot.mode == expectedMode,
+                  WQPatchCodec.digest(opened.snapshot.data) == expectedDigest else {
+                close(opened.descriptor)
+                return false
+            }
+            verified = opened
         } catch {
             return false
         }
+        defer { close(verified.descriptor) }
+
+        let recoveryName = ".wqpatch-restore-\(UUID().uuidString)"
+        guard recoveryName.withCString({
+            mkdirat(parent, $0, mode_t(0o700))
+        }) == 0 else {
+            return false
+        }
+        var recoveryDirectoryExists = true
+        var recoveryEntryPresent = false
+        var createdDirectory = stat()
+        guard recoveryName.withCString({
+            fstatat(parent, $0, &createdDirectory, AT_SYMLINK_NOFOLLOW)
+        }) == 0,
+              createdDirectory.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR),
+              createdDirectory.st_uid == geteuid(),
+              createdDirectory.st_mode & 0o077 == 0 else {
+            return false
+        }
+        let recoveryFD = recoveryName.withCString { openat(parent, $0, directoryFlags) }
+        guard recoveryFD >= 0 else { return false }
+        var openedDirectory = stat()
+        guard fstat(recoveryFD, &openedDirectory) == 0,
+              openedDirectory.st_dev == createdDirectory.st_dev,
+              openedDirectory.st_ino == createdDirectory.st_ino else {
+            close(recoveryFD)
+            return false
+        }
+        var openRecoveryFD = true
+        defer {
+            if openRecoveryFD { close(recoveryFD) }
+            if recoveryDirectoryExists && !recoveryEntryPresent {
+                var currentDirectory = stat()
+                if recoveryName.withCString({
+                    fstatat(parent, $0, &currentDirectory, AT_SYMLINK_NOFOLLOW)
+                }) == 0,
+                   currentDirectory.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR),
+                   currentDirectory.st_dev == openedDirectory.st_dev,
+                   currentDirectory.st_ino == openedDirectory.st_ino {
+                    _ = recoveryName.withCString { unlinkat(parent, $0, AT_REMOVEDIR) }
+                }
+            }
+        }
+        guard fchmod(recoveryFD, mode_t(0o700)) == 0,
+              syncDirectory(parent) == 0,
+              syncDirectory(recoveryFD) == 0 else {
+            return false
+        }
+#if WQPATCH_TESTING
+        do {
+            try WQPatchTransaction.testBeforeQuarantineRestoreStageMove?(parent, quarantine)
+        } catch {
+            return false
+        }
+#endif
+        guard renameExclusively(
+            fromParent: parent,
+            from: quarantine,
+            toParent: recoveryFD,
+            to: "entry"
+        ) == 0 else {
+            return false
+        }
+        recoveryEntryPresent = true
+        guard syncDirectory(parent) == 0,
+              syncDirectory(recoveryFD) == 0 else {
+            return false
+        }
+
+        let staged: OpenedFileSnapshot
+        do {
+            guard let opened = try openSnapshotAt(parent: recoveryFD, leaf: "entry") else {
+                return false
+            }
+            guard opened.snapshot.identity == verified.snapshot.identity,
+                  opened.snapshot.mode == verified.snapshot.mode,
+                  WQPatchCodec.digest(opened.snapshot.data) == expectedDigest,
+                  opened.size == verified.size,
+                  opened.modificationTimeSeconds == verified.modificationTimeSeconds,
+                  opened.modificationTimeNanoseconds == verified.modificationTimeNanoseconds else {
+                close(opened.descriptor)
+                return false
+            }
+            staged = opened
+        } catch {
+            return false
+        }
+        defer { close(staged.descriptor) }
+
+#if WQPATCH_TESTING
+        do {
+            try WQPatchTransaction.testBeforeQuarantineRestoreInstall?(
+                parent,
+                recoveryFD,
+                "entry",
+                leaf
+            )
+        } catch {
+            return false
+        }
+#endif
+        guard renameExclusively(
+            fromParent: recoveryFD,
+            from: "entry",
+            toParent: parent,
+            to: leaf
+        ) == 0 else {
+            return false
+        }
+        recoveryEntryPresent = false
+
+        let restored: OpenedFileSnapshot
+        do {
+            guard let opened = try openSnapshotAt(parent: parent, leaf: leaf) else {
+                return false
+            }
+            guard opened.snapshot.identity == verified.snapshot.identity,
+                  opened.snapshot.mode == expectedMode,
+                  WQPatchCodec.digest(opened.snapshot.data) == expectedDigest,
+                  opened.size == verified.size,
+                  opened.modificationTimeSeconds == verified.modificationTimeSeconds,
+                  opened.modificationTimeNanoseconds == verified.modificationTimeNanoseconds else {
+                close(opened.descriptor)
+                return false
+            }
+            restored = opened
+        } catch {
+            return false
+        }
+        close(restored.descriptor)
+        guard syncDirectory(parent) == 0,
+              syncDirectory(recoveryFD) == 0 else {
+            return false
+        }
+        close(recoveryFD)
+        openRecoveryFD = false
+        guard recoveryName.withCString({
+            unlinkat(parent, $0, AT_REMOVEDIR)
+        }) == 0 else {
+            return false
+        }
+        recoveryDirectoryExists = false
         return syncDirectory(parent) == 0
     }
 
@@ -7168,10 +7323,12 @@ enum SecurePatchFileSystem {
                         throw WQPatchError.applyFailed
                     }
                     let quarantined: FileSnapshot
+                    var observedQuarantine: FileSnapshot?
                     do {
                         guard let snapshot = try readAt(parent: parent, leaf: quarantine) else {
                             throw WQPatchError.targetModified
                         }
+                        observedQuarantine = snapshot
                         try assertExpected(
                             snapshot,
                             digest: expectedCurrentDigest,
@@ -7181,15 +7338,17 @@ enum SecurePatchFileSystem {
                         )
                         quarantined = snapshot
                     } catch {
-                        // Restore only the original verified inode and bytes;
-                        // otherwise preserve the quarantine for recovery.
+                        // Restore the exact quarantined snapshot without
+                        // overwriting a leaf that appeared in the meantime.
+                        let recoverable = observedQuarantine
                         guard restoreQuarantineEntry(
                             parent: parent,
                             quarantine: quarantine,
                             leaf: leaf,
-                            identity: verifiedIdentity,
-                            expectedDigest: WQPatchCodec.digest(latest.data),
-                            expectedMode: latest.mode
+                            identity: recoverable?.identity ?? verifiedIdentity,
+                            expectedDigest: recoverable.map { WQPatchCodec.digest($0.data) }
+                                ?? WQPatchCodec.digest(latest.data),
+                            expectedMode: recoverable?.mode ?? latest.mode
                         ) else {
                             throw WQPatchError.recoveryRequired
                         }
@@ -7277,22 +7436,27 @@ enum SecurePatchFileSystem {
                 throw WQPatchError.applyFailed
             }
             let quarantined: FileSnapshot
+            var observedQuarantine: FileSnapshot?
             do {
-                guard let snapshot = try readAt(parent: parent, leaf: quarantine),
-                      WQPatchCodec.digest(snapshot.data) == expectedDigest,
+                guard let snapshot = try readAt(parent: parent, leaf: quarantine) else {
+                    throw WQPatchError.targetModified
+                }
+                observedQuarantine = snapshot
+                guard WQPatchCodec.digest(snapshot.data) == expectedDigest,
                       snapshot.mode == expectedMode,
                       snapshot.identity == current.identity else {
                     throw WQPatchError.targetModified
                 }
                 quarantined = snapshot
             } catch {
+                let recoverable = observedQuarantine
                 guard restoreQuarantineEntry(
                     parent: parent,
                     quarantine: quarantine,
                     leaf: leaf,
-                    identity: current.identity,
-                    expectedDigest: expectedDigest,
-                    expectedMode: expectedMode
+                    identity: recoverable?.identity ?? current.identity,
+                    expectedDigest: recoverable.map { WQPatchCodec.digest($0.data) } ?? expectedDigest,
+                    expectedMode: recoverable?.mode ?? expectedMode
                 ) else {
                     throw WQPatchError.recoveryRequired
                 }
@@ -8085,6 +8249,14 @@ enum SecurePatchFileSystem {
     }
 
     private static func readAt(parent: Int32, leaf: String) throws -> FileSnapshot? {
+        guard let opened = try openSnapshotAt(parent: parent, leaf: leaf) else {
+            return nil
+        }
+        defer { close(opened.descriptor) }
+        return opened.snapshot
+    }
+
+    private static func openSnapshotAt(parent: Int32, leaf: String) throws -> OpenedFileSnapshot? {
         var info = stat()
         let result = leaf.withCString { fstatat(parent, $0, &info, AT_SYMLINK_NOFOLLOW) }
         if result != 0 {
@@ -8097,7 +8269,10 @@ enum SecurePatchFileSystem {
         guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { throw WQPatchError.unsafePath }
         let fd = leaf.withCString { openat(parent, $0, readFlags) }
         guard fd >= 0 else { throw WQPatchError.unsafePath }
-        defer { close(fd) }
+        var closeDescriptor = true
+        defer {
+            if closeDescriptor { close(fd) }
+        }
         var opened = stat()
         guard fstat(fd, &opened) == 0,
               opened.st_dev == info.st_dev,
@@ -8109,15 +8284,24 @@ enum SecurePatchFileSystem {
         guard fstat(fd, &after) == 0,
               after.st_dev == opened.st_dev,
               after.st_ino == opened.st_ino,
-        after.st_size == opened.st_size,
-        after.st_mtimespec.tv_sec == opened.st_mtimespec.tv_sec,
-        after.st_mtimespec.tv_nsec == opened.st_mtimespec.tv_nsec else {
+              after.st_size == opened.st_size,
+              after.st_mode & 0o7777 == opened.st_mode & 0o7777,
+              after.st_mtimespec.tv_sec == opened.st_mtimespec.tv_sec,
+              after.st_mtimespec.tv_nsec == opened.st_mtimespec.tv_nsec else {
             throw WQPatchError.targetModified
         }
-        return FileSnapshot(
+        let snapshot = FileSnapshot(
             data: data,
             mode: UInt16(opened.st_mode & 0o7777),
             identity: WQPatchFileIdentity(device: UInt64(opened.st_dev), inode: UInt64(opened.st_ino))
+        )
+        closeDescriptor = false
+        return OpenedFileSnapshot(
+            descriptor: fd,
+            snapshot: snapshot,
+            size: Int64(after.st_size),
+            modificationTimeSeconds: Int64(after.st_mtimespec.tv_sec),
+            modificationTimeNanoseconds: Int64(after.st_mtimespec.tv_nsec)
         )
     }
 

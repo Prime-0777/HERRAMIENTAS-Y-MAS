@@ -389,6 +389,8 @@ private enum WQPatchTests {
         try runTest("testModifiedRestoreRollbackPreservesCurrentFiles", testModifiedRestoreRollbackPreservesCurrentFiles)
         try runTest("testInterruptedModifiedRestoreRecoversSafely", testInterruptedModifiedRestoreRecoversSafely)
         try runTest("testFinalReplaceSubstitutionPreservesExternalContent", testFinalReplaceSubstitutionPreservesExternalContent)
+        try runTest("testApplyFinalReplaceSubstitutionPreservesExternalContent", testApplyFinalReplaceSubstitutionPreservesExternalContent)
+        try runTest("testQuarantineRestoreRacesPreserveRecoveryMaterial", testQuarantineRestoreRacesPreserveRecoveryMaterial)
         try runTest("testQuarantineDirectorySyncFailureRestoresOriginal", testQuarantineDirectorySyncFailureRestoresOriginal)
         try runTest(
             "testQuarantineSyncFailurePreservesChangedOriginal",
@@ -3872,6 +3874,7 @@ private enum WQPatchTests {
             )
             let external = Data("external final-window content".utf8)
             var substituted = false
+            var externalIdentity: WQPatchFileIdentity?
             defer {
 #if WQPATCH_TESTING
                 WQPatchTransaction.testBeforeFinalReplace = nil
@@ -3882,6 +3885,7 @@ private enum WQPatchTests {
                 if !substituted {
                     substituted = true
                     try external.write(to: target, options: .atomic)
+                    externalIdentity = try fileIdentity(at: target)
                 }
             }
 #endif
@@ -3906,9 +3910,14 @@ private enum WQPatchTests {
                 }
             }
             try check(substituted, "the final-window substitution actually happened")
+            guard let externalIdentity = externalIdentity else {
+                throw TestFailure.assertion("could not capture the substituted file identity")
+            }
+            let preservedData = try Data(contentsOf: target)
+            let preservedIdentity = try fileIdentity(at: target)
             try check(
-                try Data(contentsOf: target) == external,
-                "content substituted in the final replace window is preserved"
+                preservedData == external && preservedIdentity == externalIdentity,
+                "the substituted content and inode are preserved in the final replace window"
             )
         }
         // Remove path: a patch-created file is substituted just before the
@@ -3933,6 +3942,7 @@ private enum WQPatchTests {
             )
             let external = Data("external content, not patch-created".utf8)
             var substituted = false
+            var externalIdentity: WQPatchFileIdentity?
             defer {
 #if WQPATCH_TESTING
                 WQPatchTransaction.testBeforeFinalReplace = nil
@@ -3943,6 +3953,7 @@ private enum WQPatchTests {
                 if !substituted {
                     substituted = true
                     try external.write(to: target, options: .atomic)
+                    externalIdentity = try fileIdentity(at: target)
                 }
             }
 #endif
@@ -3967,10 +3978,257 @@ private enum WQPatchTests {
                 }
             }
             try check(substituted, "the final-window substitution before removal actually happened")
+            guard let externalIdentity = externalIdentity else {
+                throw TestFailure.assertion("could not capture the substituted file identity")
+            }
+            let preservedData = try Data(contentsOf: target)
+            let preservedIdentity = try fileIdentity(at: target)
             try check(
-                try Data(contentsOf: target) == external,
-                "content substituted in the final remove window is not deleted"
+                preservedData == external && preservedIdentity == externalIdentity,
+                "the substituted content and inode are preserved before removal"
             )
+        }
+    }
+
+    private static func testApplyFinalReplaceSubstitutionPreservesExternalContent() throws {
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("container", isDirectory: true)
+            let backups = directory.appendingPathComponent("backups", isDirectory: true)
+            let target = root.appendingPathComponent("Documents/file.bin")
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data("original".utf8).write(to: target)
+            let project = makeProject(name: "Apply final replace race", rules: [
+                makeRule(path: "Documents/file.bin", replacement: Data("patched".utf8))
+            ])
+            let external = Data("external final-window content".utf8)
+            var substituted = false
+            var externalIdentity: WQPatchFileIdentity?
+            defer {
+#if WQPATCH_TESTING
+                WQPatchTransaction.testBeforeFinalReplace = nil
+#endif
+            }
+#if WQPATCH_TESTING
+            WQPatchTransaction.testBeforeFinalReplace = {
+                if !substituted {
+                    substituted = true
+                    try external.write(to: target, options: .atomic)
+                    externalIdentity = try fileIdentity(at: target)
+                }
+            }
+#endif
+            try expectFailure("Apply aborts when an external file replaces its destination") {
+                _ = try WQPatchTransaction.apply(
+                    project: project,
+                    containerRoot: root,
+                    backupRoot: backups
+                )
+            }
+            try check(substituted, "the Apply final-window substitution actually happened")
+            guard let externalIdentity = externalIdentity else {
+                throw TestFailure.assertion("could not capture the Apply substitution identity")
+            }
+            let preservedData = try Data(contentsOf: target)
+            let preservedIdentity = try fileIdentity(at: target)
+            try check(
+                preservedData == external && preservedIdentity == externalIdentity,
+                "failed Apply preserves the external destination content and inode"
+            )
+        }
+    }
+
+    private static func testQuarantineRestoreRacesPreserveRecoveryMaterial() throws {
+        let scenarios = [
+            "substitution-before-read",
+            "substitution-before-stage-move",
+            "substitution-before-final-rename",
+            "destination-appears",
+            "recovery-fails"
+        ]
+        for scenario in scenarios {
+            try withTemporaryDirectory { directory in
+                let root = directory.appendingPathComponent("container", isDirectory: true)
+                try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+                let target = root.appendingPathComponent("file.bin")
+                let original = Data("verified original".utf8)
+                let foreign = Data("unexpected external content".utf8)
+                try original.write(to: target)
+                let originalIdentity = try fileIdentity(at: target)
+                var targetInfo = stat()
+                guard target.path.withCString({ lstat($0, &targetInfo) }) == 0 else {
+                    throw TestFailure.assertion("could not inspect quarantine race test target")
+                }
+                let mode = UInt16(targetInfo.st_mode & 0o7777)
+                var triggered = false
+                var quarantineName: String?
+                let heldName = ".held-\(UUID().uuidString)"
+                defer {
+#if WQPATCH_TESTING
+                    WQPatchTransaction.testBeforeQuarantineRestoreRead = nil
+                    WQPatchTransaction.testBeforeQuarantineRestoreStageMove = nil
+                    WQPatchTransaction.testBeforeQuarantineRestoreInstall = nil
+                    WQPatchTransaction.testNextDirectorySyncError = nil
+#endif
+                }
+
+                func replaceQuarantineEntry(parent: Int32, name: String) throws {
+                    let moveResult = name.withCString { source in
+                        heldName.withCString { destination in
+                            renameat(parent, source, parent, destination)
+                        }
+                    }
+                    guard moveResult == 0 else {
+                        throw TestFailure.assertion("could not retain the verified quarantine entry")
+                    }
+                    try Self.writeTestFile(foreign, name: name, directoryFD: parent)
+                    quarantineName = name
+                    triggered = true
+                }
+
+#if WQPATCH_TESTING
+                switch scenario {
+                case "substitution-before-read":
+                    WQPatchTransaction.testBeforeQuarantineRestoreRead = { parent, name in
+                        try replaceQuarantineEntry(parent: parent, name: name)
+                    }
+                case "substitution-before-stage-move":
+                    WQPatchTransaction.testBeforeQuarantineRestoreStageMove = { parent, name in
+                        try replaceQuarantineEntry(parent: parent, name: name)
+                    }
+                case "substitution-before-final-rename":
+                    WQPatchTransaction.testBeforeQuarantineRestoreInstall = {
+                        _, recoveryFD, entry, _ in
+                        let moveResult = entry.withCString { source in
+                            heldName.withCString { destination in
+                                renameat(recoveryFD, source, recoveryFD, destination)
+                            }
+                        }
+                        guard moveResult == 0 else {
+                            throw TestFailure.assertion("could not retain staged verified content")
+                        }
+                        try Self.writeTestFile(foreign, name: entry, directoryFD: recoveryFD)
+                        triggered = true
+                    }
+                case "destination-appears":
+                    WQPatchTransaction.testBeforeQuarantineRestoreInstall = {
+                        parent, _, _, leaf in
+                        try Self.writeTestFile(foreign, name: leaf, directoryFD: parent)
+                        triggered = true
+                    }
+                case "recovery-fails":
+                    WQPatchTransaction.testBeforeQuarantineRestoreInstall = { _, _, _, _ in
+                        triggered = true
+                        throw TestFailure.injected
+                    }
+                default:
+                    throw TestFailure.assertion("unknown quarantine restore race scenario")
+                }
+                WQPatchTransaction.testNextDirectorySyncError = EIO
+#endif
+                do {
+                    try SecurePatchFileSystem.atomicReplace(
+                        Data("replacement".utf8),
+                        relativePath: "file.bin",
+                        root: root,
+                        expectedCurrentDigest: WQPatchCodec.digest(original),
+                        expectedAbsent: false,
+                        expectedCurrentMode: mode,
+                        mode: mode
+                    )
+                    throw TestFailure.assertion("\(scenario) must require recovery")
+                } catch WQPatchError.recoveryRequired {
+                }
+                try check(triggered, "\(scenario) was injected")
+
+                switch scenario {
+                case "substitution-before-read":
+                    guard let quarantineName = quarantineName else {
+                        throw TestFailure.assertion("quarantine name was not captured")
+                    }
+                    let heldURL = root.appendingPathComponent(heldName)
+                    let heldData = try Data(contentsOf: heldURL)
+                    let heldIdentity = try fileIdentity(at: heldURL)
+                    try check(
+                        heldData == original && heldIdentity == originalIdentity,
+                        "pre-read substitution retains the verified file and inode"
+                    )
+                    let quarantineURL = root.appendingPathComponent(quarantineName)
+                    let quarantineData = try Data(contentsOf: quarantineURL)
+                    let quarantineIdentity = try fileIdentity(at: quarantineURL)
+                    try check(
+                        quarantineData == foreign && quarantineIdentity != originalIdentity,
+                        "pre-read substitution remains in quarantine"
+                    )
+                    try check(
+                        !FileManager.default.fileExists(atPath: target.path),
+                        "pre-read substitution is not installed at the destination"
+                    )
+                case "substitution-before-stage-move":
+                    let heldURL = root.appendingPathComponent(heldName)
+                    let heldData = try Data(contentsOf: heldURL)
+                    let heldIdentity = try fileIdentity(at: heldURL)
+                    try check(
+                        heldData == original && heldIdentity == originalIdentity,
+                        "pre-stage substitution retains the verified file and inode"
+                    )
+                    try check(
+                        try restoreRecoveryEntries(in: root).contains {
+                            $0.data == foreign && $0.identity != originalIdentity
+                        },
+                        "pre-stage substitution is preserved in recovery staging"
+                    )
+                    try check(
+                        !FileManager.default.fileExists(atPath: target.path),
+                        "pre-stage substitution is not installed at the destination"
+                    )
+                case "substitution-before-final-rename":
+                    try check(
+                        try Data(contentsOf: target) == foreign,
+                        "late substitution is preserved at the previously absent destination"
+                    )
+                    try check(
+                        try fileIdentity(at: target) != originalIdentity,
+                        "late substitution is not mistaken for the verified inode"
+                    )
+                    try check(
+                        try restoreRecoveryEntries(in: root).contains {
+                            $0.data == original && $0.identity == originalIdentity
+                        },
+                        "late substitution does not discard the verified staged inode"
+                    )
+                case "destination-appears":
+                    try check(
+                        try Data(contentsOf: target) == foreign,
+                        "exclusive install preserves the concurrent destination"
+                    )
+                    try check(
+                        try fileIdentity(at: target) != originalIdentity,
+                        "exclusive install does not mistake the concurrent file for the verified inode"
+                    )
+                    try check(
+                        try restoreRecoveryEntries(in: root).contains {
+                            $0.data == original && $0.identity == originalIdentity
+                        },
+                        "the verified inode remains available after destination collision"
+                    )
+                case "recovery-fails":
+                    try check(
+                        !FileManager.default.fileExists(atPath: target.path),
+                        "failed recovery leaves the destination absent"
+                    )
+                    try check(
+                        try restoreRecoveryEntries(in: root).contains {
+                            $0.data == original && $0.identity == originalIdentity
+                        },
+                        "failed recovery preserves the verified inode in staging"
+                    )
+                default:
+                    throw TestFailure.assertion("unknown quarantine restore race scenario")
+                }
+            }
         }
     }
 
@@ -3985,6 +4243,7 @@ private enum WQPatchTests {
             )
             let original = Data("original-before-fsync-failure".utf8)
             try original.write(to: target)
+            let originalIdentity = try fileIdentity(at: target)
             let project = makeProject(name: "Quarantine fsync failure", rules: [
                 makeRule(path: "Documents/file.bin", replacement: Data("patched".utf8))
             ])
@@ -4003,9 +4262,11 @@ private enum WQPatchTests {
                     backupRoot: backups
                 )
             }
+            let restoredData = try Data(contentsOf: target)
+            let restoredIdentity = try fileIdentity(at: target)
             try check(
-                try Data(contentsOf: target) == original,
-                "fsync failure restores the original destination instead of leaving a silent replacement"
+                restoredData == original && restoredIdentity == originalIdentity,
+                "fsync failure restores the original destination inode instead of leaving a silent replacement"
             )
             let active = try WQPatchTransaction.validatedActiveReceipt(
                 projectID: project.id,
@@ -6632,6 +6893,82 @@ private enum WQPatchTests {
             try visit(root)
         }
         return inventory
+    }
+
+    private static func writeTestFile(_ data: Data, name: String, directoryFD: Int32) throws {
+        let fd = name.withCString {
+            openat(
+                directoryFD,
+                $0,
+                O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                mode_t(0o600)
+            )
+        }
+        guard fd >= 0 else {
+            throw TestFailure.assertion("could not create injected test file \(name)")
+        }
+        defer { close(fd) }
+        var offset = 0
+        try data.withUnsafeBytes { bytes in
+            guard let baseAddress = bytes.baseAddress else {
+                throw TestFailure.assertion("test file data was unexpectedly empty")
+            }
+            while offset < bytes.count {
+                let count = Darwin.write(
+                    fd,
+                    baseAddress.advanced(by: offset),
+                    bytes.count - offset
+                )
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0 else {
+                    throw TestFailure.assertion("could not write injected test file \(name)")
+                }
+                offset += count
+            }
+        }
+        guard fsync(fd) == 0 else {
+            throw TestFailure.assertion("could not sync injected test file \(name)")
+        }
+    }
+
+    private static func fileIdentity(at url: URL) throws -> WQPatchFileIdentity {
+        var info = stat()
+        guard url.path.withCString({ lstat($0, &info) }) == 0,
+              info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
+            throw TestFailure.assertion("could not inspect test file identity at \(url.path)")
+        }
+        return WQPatchFileIdentity(device: UInt64(info.st_dev), inode: UInt64(info.st_ino))
+    }
+
+    private static func restoreRecoveryEntries(
+        in root: URL
+    ) throws -> [(identity: WQPatchFileIdentity, data: Data)] {
+        var result: [(identity: WQPatchFileIdentity, data: Data)] = []
+        let entries = try FileManager.default.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: []
+        )
+        for directory in entries where directory.lastPathComponent.hasPrefix(".wqpatch-restore-") {
+            guard try directory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
+                continue
+            }
+            let children = try FileManager.default.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: []
+            )
+            for child in children {
+                let values = try child.resourceValues(forKeys: [.isRegularFileKey])
+                if values.isRegularFile == true {
+                    result.append((
+                        identity: try fileIdentity(at: child),
+                        data: try Data(contentsOf: child)
+                    ))
+                }
+            }
+        }
+        return result
     }
 
     private static func withTemporaryDirectory(_ body: (URL) throws -> Void) throws {
