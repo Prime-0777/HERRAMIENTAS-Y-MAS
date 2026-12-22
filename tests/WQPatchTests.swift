@@ -1489,10 +1489,17 @@ private enum WQPatchTests {
             let root = directory.appendingPathComponent("container", isDirectory: true)
             let backups = directory.appendingPathComponent("backups", isDirectory: true)
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+            let existing = root.appendingPathComponent("Existing", isDirectory: true)
+            let originalTarget = existing.appendingPathComponent("original.bin")
+            try FileManager.default.createDirectory(at: existing, withIntermediateDirectories: false)
+            try Data("original".utf8).write(to: originalTarget)
             let project = makeProject(
                 name: "Legacy directory journal",
-                directories: [makeDirectory("Library/Created")],
-                rules: []
+                directories: [makeDirectory("Documents")],
+                rules: [
+                    makeRule(path: "Documents/new.bin", replacement: Data("new-patched".utf8)),
+                    makeRule(path: "Existing/original.bin", replacement: Data("patched".utf8))
+                ]
             )
             let receipt = try WQPatchTransaction.apply(
                 project: project,
@@ -1504,9 +1511,10 @@ private enum WQPatchTests {
                 options: [],
                 format: nil
             ) as? [String: Any] ?? [:]
-            journal["schemaVersion"] = 4
+            journal["schemaVersion"] = 2
             journal.removeValue(forKey: "directoryPlan")
             journal.removeValue(forKey: "createdDirectoryIdentities")
+            journal.removeValue(forKey: "declaredDirectoryTargets")
             journal.removeValue(forKey: "integrityTag")
             let legacyData = try PropertyListSerialization.data(
                 fromPropertyList: journal,
@@ -1515,7 +1523,7 @@ private enum WQPatchTests {
             )
             try legacyData.write(to: receipt.journalURL, options: .atomic)
 
-            let target = root.appendingPathComponent("Library/Created", isDirectory: true)
+            let target = root.appendingPathComponent("Documents", isDirectory: true)
             let inspection = try WQPatchTransaction.inspectInstallation(
                 project: project,
                 containerRoot: root,
@@ -1535,16 +1543,27 @@ private enum WQPatchTests {
                 inventory.first?["status"] as? String == "recovery_required",
                 "legacy directory journal is not exposed as safely restorable"
             )
-            try expectFailure("legacy journal cannot authorize directory removal without authenticated ownership") {
+            do {
                 try WQPatchTransaction.restore(
                     projectID: project.id,
                     containerRoot: root,
                     backupRoot: backups
                 )
+                throw TestFailure.assertion(
+                    "legacy journal cannot authorize directory removal without authenticated ownership"
+                )
+            } catch let error as WQPatchError {
+                guard case .recoveryRequired = error else {
+                    throw TestFailure.assertion(
+                        "legacy directory ownership failure reports recoveryRequired"
+                    )
+                }
             }
+            let originalAfterFailedRestore = try Data(contentsOf: originalTarget)
             try check(
-                FileManager.default.fileExists(atPath: target.path),
-                "legacy directory remains untouched when ownership cannot be authenticated"
+                FileManager.default.fileExists(atPath: target.path)
+                    && originalAfterFailedRestore == Data("patched".utf8),
+                "legacy directory and patched original file remain untouched without authenticated ownership"
             )
         }
 
@@ -3756,7 +3775,7 @@ private enum WQPatchTests {
                 makeRule(path: "Documents/first.bin", replacement: Data("patched-first".utf8)),
                 makeRule(path: "Documents/second.bin", replacement: Data("patched-second".utf8))
             ])
-            _ = try WQPatchTransaction.apply(project: project, containerRoot: root, backupRoot: backups)
+            let receipt = try WQPatchTransaction.apply(project: project, containerRoot: root, backupRoot: backups)
             let token = try restorePreviewToken(
                 project: project,
                 root: root,
@@ -3777,6 +3796,22 @@ private enum WQPatchTests {
                 try Data(contentsOf: first) == Data("patched-first".utf8)
                     && Data(contentsOf: second) == Data("patched-second".utf8),
                 "failed Restore rollback returns all targets to their applied contents"
+            )
+            let journal = try PropertyListDecoder().decode(
+                TestJournal.self,
+                from: Data(contentsOf: receipt.journalURL)
+            )
+            try check(
+                journal.status == .applied
+                    && journal.restoreAttempts?.last?.result == "failed",
+                "failed Restore persists its attempt while keeping the journal applied"
+            )
+            try check(
+                FileManager.default.fileExists(
+                    atPath: receipt.journalURL.deletingLastPathComponent()
+                        .appendingPathComponent("original-0.bin").path
+                ),
+                "failed Restore retains the original backup after rollback"
             )
             do {
                 try WQPatchTransaction.restore(

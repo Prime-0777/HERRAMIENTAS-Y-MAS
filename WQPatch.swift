@@ -1183,6 +1183,12 @@ enum WQPatchInstallationState: String {
 enum WQPatchTransaction {
     private struct DirectoryRemovalFailure: Error {}
 
+    private enum RestoreAttemptPersistenceResult {
+        case persisted
+        case skippedLegacyJournal
+        case noActiveJournal
+    }
+
     private static func restoreTrace(_ message: @autoclosure () -> String) {
 #if WQPATCH_TESTING
         FileHandle.standardError.write(Data("RESTORE TRACE: \(message())\n".utf8))
@@ -2515,20 +2521,28 @@ enum WQPatchTransaction {
                     break
                 }
             }
+            restoreTrace("STEP START: persist failed Restore attempt")
             do {
-                try restoreTraceStep("persist failed Restore attempt", includeErrorDetails: false) {
-                    try SecurePatchFileSystem.withTransactionLock(at: backupRoot) {
-                        try recordRestoreAttempt(
-                            projectID: projectID,
-                            sourceRuleID: sourceRuleID,
-                            backupRoot: backupRoot,
-                            result: "failed",
-                            fileManager: fileManager,
-                            restoreDiagnostics: true
-                        )
-                    }
+                let persistenceResult = try SecurePatchFileSystem.withTransactionLock(at: backupRoot) {
+                    try recordRestoreAttempt(
+                        projectID: projectID,
+                        sourceRuleID: sourceRuleID,
+                        backupRoot: backupRoot,
+                        result: "failed",
+                        fileManager: fileManager,
+                        restoreDiagnostics: true
+                    )
+                }
+                switch persistenceResult {
+                case .persisted:
+                    restoreTrace("STEP PASS: persist failed Restore attempt")
+                case .skippedLegacyJournal:
+                    restoreTrace("STEP SKIP: persist failed Restore attempt (legacy journal is not rewritten)")
+                case .noActiveJournal:
+                    restoreTrace("STEP SKIP: persist failed Restore attempt (no active journal)")
                 }
             } catch {
+                restoreTrace("STEP FAIL: persist failed Restore attempt")
                 restoreTraceError("FAILED RESTORE ATTEMPT JOURNAL PERSISTENCE ERROR", error: error)
                 throw WQPatchError.recoveryRequired
             }
@@ -3092,16 +3106,16 @@ enum WQPatchTransaction {
         result: String,
         fileManager: FileManager,
         restoreDiagnostics: Bool = false
-    ) throws {
+    ) throws -> RestoreAttemptPersistenceResult {
         guard var journal = try activeJournal(
             projectID: projectID,
             sourceRuleID: sourceRuleID,
             backupRoot: backupRoot,
             fileManager: fileManager,
             restoreDiagnostics: restoreDiagnostics
-        ) else { return }
+        ) else { return .noActiveJournal }
         guard journal.schemaVersion == schemaVersion, journal.integrityTag != nil else {
-            return
+            return .skippedLegacyJournal
         }
         journal.restoreAttempts = (journal.restoreAttempts ?? []) + [
             RestoreAttempt(attemptedAt: Date(), result: result)
@@ -3113,6 +3127,7 @@ enum WQPatchTransaction {
         ) {
             try writeJournal(&journal, to: journalURL(for: journal, backupRoot: backupRoot))
         }
+        return .persisted
     }
 
     static func backupInventory(
@@ -4366,7 +4381,14 @@ enum WQPatchTransaction {
     ) throws -> RestorePreviewReceipt {
         guard journal.projectID == projectID else { throw WQPatchError.stalePreview }
         if journal.status == .applied || journal.status == .restoring {
-            try verifyDirectoryPlan(journal, roots: roots, allowRemovedOwned: true)
+            if journal.schemaVersion == schemaVersion {
+                try verifyDirectoryPlan(journal, roots: roots, allowRemovedOwned: true)
+            } else {
+                let legacyCreatedDirectoryTargets = try directoryTargets(in: journal)
+                guard legacyCreatedDirectoryTargets.isEmpty else {
+                    throw WQPatchError.recoveryRequired
+                }
+            }
         }
         let journalSnapshot = try SecurePatchFileSystem.readSupportFile(
             name: journalFileURL.lastPathComponent,
