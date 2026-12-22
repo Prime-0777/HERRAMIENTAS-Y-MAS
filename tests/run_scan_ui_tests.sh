@@ -8,10 +8,28 @@ OUT=$(mktemp -d "$ROOT/.work/tests/ui.XXXXXX")
 APP="$OUT/WQScanUITests.app"
 mkdir -p "$APP"
 SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
-FLAGS=(-fobjc-arc -fmodules "-fmodules-cache-path=$OUT/modules" -target arm64-apple-ios15.0-simulator -isysroot "$SDK" -Wall -Wextra -Werror -O1)
+SWIFT_TARGET=arm64-apple-ios15.0-simulator
+SWIFT_OBJECT="$OUT/WQFilesSwift.o"
+SWIFT_COMPAT_LIBS="$(dirname "$(dirname "$(xcrun --sdk iphonesimulator --find swiftc)")")/lib/swift/iphonesimulator"
+xcrun --sdk iphonesimulator swiftc -target "$SWIFT_TARGET" -sdk "$SDK" -module-name WQFiles \
+    -parse-as-library -O -whole-module-optimization -swift-version 5 -warnings-as-errors \
+    -module-cache-path "$OUT/modules-swift" -import-objc-header WQShortcuts.h \
+    -emit-module -emit-module-path "$OUT/WQFiles.swiftmodule" \
+    -emit-objc-header-path "$OUT/WQFiles-Swift.h" \
+    -c WQShortcuts.swift WQPatch.swift WallpaperLabModels.swift SecureZIPArchive.swift \
+    WallpaperLabService.swift WallpaperInstaller.swift WQWallpaperLabManager.swift \
+    -o "$SWIFT_OBJECT"
+[[ -s "$SWIFT_OBJECT" ]] || { echo "swiftc wrote no Swift object" >&2; exit 1; }
+[[ -s "$OUT/WQFiles.swiftmodule" ]] || { echo "swiftc wrote no Swift module" >&2; exit 1; }
+[[ -s "$OUT/WQFiles-Swift.h" ]] || { echo "swiftc wrote no Objective-C bridge header" >&2; exit 1; }
+echo "Swift compile and Objective-C bridge generation: PASS"
+FLAGS=(-fobjc-arc -fmodules "-fmodules-cache-path=$OUT/modules-objc" -target "$SWIFT_TARGET" -isysroot "$SDK" -Wall -Wextra -Werror -O1 -include "$OUT/WQFiles-Swift.h")
 xcrun --sdk iphonesimulator clang "${FLAGS[@]}" -Dmain=WQProductionMain -c main.m -o "$OUT/main.o"
-xcrun --sdk iphonesimulator clang "${FLAGS[@]}" -framework UIKit -framework Foundation -framework Security -framework UniformTypeIdentifiers -framework JavaScriptCore -lsqlite3 -lz \
-    WQCore.m WQAccess.m WQScanTask.m WQLocalization.m WQLaunchServices.m WQUI.m WQSharing.m WQApps.m WQCache.m WQPlistEditor.m WQHexViewer.m WQSQLiteViewer.m WQSQLiteSave.m WQHealth.m WQTrash.m WQArchive.m WQSyntax.m WQMediaStream.m WQWebServer.m WQTheme.m WQInspector.m WQShortcuts.m WQCrash.m WQHotdog.m tests/WQScanUITests.m "$OUT/main.o" -o "$APP/WQScanUITests"
+xcrun --sdk iphonesimulator clang "${FLAGS[@]}" -framework UIKit -framework Foundation -framework CryptoKit -framework Security -framework UniformTypeIdentifiers -framework JavaScriptCore -weak_framework AppIntents -lsqlite3 -lz \
+    WQCore.m WQAccess.m WQScanTask.m WQLocalization.m WQLaunchServices.m WQUI.m WQSharing.m WQApps.m WQCache.m WQPlistEditor.m WQHexViewer.m WQSQLiteViewer.m WQSQLiteSave.m WQHealth.m WQTrash.m WQArchive.m WQSyntax.m WQMediaStream.m WQWebServer.m WQTheme.m WQInspector.m WQShortcuts.m WQCrash.m WQHotdog.m tests/WQScanUITests.m "$OUT/main.o" "$SWIFT_OBJECT" \
+    -L "$SDK/usr/lib/swift" -L "$SWIFT_COMPAT_LIBS" \
+    -Xlinker -rpath -Xlinker /usr/lib/swift
+[[ -x "$APP/WQScanUITests" ]] || { echo "clang produced no executable UIKit test app" >&2; exit 1; }
 cat > "$APP/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>cz.kolbi.wqfiles.scan-tests</string><key>CFBundleExecutable</key><string>WQScanUITests</string><key>CFBundleName</key><string>WQ Scan Tests</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>1</string><key>CFBundleShortVersionString</key><string>1.0</string><key>MinimumOSVersion</key><string>15.0</string><key>LSRequiresIPhoneOS</key><true/><key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict><key>UILaunchScreen</key><dict/>

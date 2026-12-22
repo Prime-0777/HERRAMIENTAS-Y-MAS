@@ -10,6 +10,8 @@ enum WQPatchError: Error, LocalizedError {
     case multipleBundlesUnsupported
     case unsafePath
     case symbolicLinkUnsupported
+    case legacyMigrationUnsafe
+    case stalePreview
     case unsupportedFormat
     case unsupportedVersion
     case invalidPassword
@@ -38,6 +40,10 @@ enum WQPatchError: Error, LocalizedError {
             return "This compatibility operation accepts one bundle; provide a container for every bundle in the patch."
         case .unsafePath: return "The patch contains an unsafe path."
         case .symbolicLinkUnsupported: return "Symbolic links are not supported."
+        case .legacyMigrationUnsafe:
+            return "The original 3105 transaction could not be adopted safely. Its package, journal, and backups were preserved."
+        case .stalePreview:
+            return "Patch targets or recovery state changed after preview. Review the updated destinations and confirm again; recovery data is preserved."
         case .unsupportedFormat: return "The file is not a supported 3105 patch."
         case .unsupportedVersion: return "The patch uses an unsupported schema version."
         case .invalidPassword: return "The password is incorrect or the patch is corrupted."
@@ -147,6 +153,11 @@ struct WQPatchDirectory: Codable, Hashable {
 }
 
 private struct WQPatchDirectoryIdentity: Codable, Equatable, Hashable {
+    let device: UInt64
+    let inode: UInt64
+}
+
+private struct WQPatchFileIdentity: Codable, Equatable, Hashable {
     let device: UInt64
     let inode: UInt64
 }
@@ -630,6 +641,105 @@ enum WQPatchCodec {
 }
 
 enum WQPatchPackageStore {
+    static func migrateLegacyPackages(
+        from legacyRoot: URL,
+        to patchesRoot: URL,
+        fileManager: FileManager = .default
+    ) throws -> [URL] {
+        let legacy = legacyRoot.standardizedFileURL
+        let destination = patchesRoot.standardizedFileURL
+        guard legacy != destination else { throw WQPatchError.unsafePath }
+        var legacyInfo = stat()
+        guard legacy.path.withCString({ lstat($0, &legacyInfo) }) == 0 else {
+            if errno == ENOENT { return [] }
+            throw WQPatchError.unsafePath
+        }
+        guard legacyInfo.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else {
+            throw WQPatchError.unsafePath
+        }
+        try SecurePatchFileSystem.validateDirectory(legacy)
+        try fileManager.createDirectory(at: destination, withIntermediateDirectories: true)
+        try SecurePatchFileSystem.validateDirectory(destination)
+
+        let legacyPackages = try fileManager.contentsOfDirectory(
+            at: legacy,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants]
+        )
+        let currentPackages = try fileManager.contentsOfDirectory(
+            at: destination,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants]
+        )
+        var knownPackages: [UUID: Data] = [:]
+        for existing in currentPackages where ["3105", "3105pass"].contains(existing.pathExtension.lowercased()) {
+            let values = try existing.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard values.isRegularFile == true, values.isSymbolicLink != true else {
+                throw WQPatchError.symbolicLinkUnsupported
+            }
+            guard let data = try SecurePatchFileSystem.readFile(
+                relativePath: existing.lastPathComponent,
+                root: destination,
+                allowMissing: false
+            )?.data else {
+                throw WQPatchError.unsupportedFormat
+            }
+            let summary = try WQPatchCodec.inspect(data)
+            if let previous = knownPackages[summary.packageID], previous != data {
+                throw WQPatchError.duplicatePackage
+            }
+            knownPackages[summary.packageID] = data
+        }
+        var migrated: [URL] = []
+
+        for source in legacyPackages where ["3105", "3105pass"].contains(source.pathExtension.lowercased()) {
+            let sourceValues = try source.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard sourceValues.isRegularFile == true, sourceValues.isSymbolicLink != true else {
+                throw WQPatchError.symbolicLinkUnsupported
+            }
+            guard let sourceSnapshot = try SecurePatchFileSystem.readFile(
+                relativePath: source.lastPathComponent,
+                root: legacy,
+                allowMissing: false
+            ) else {
+                throw WQPatchError.unsupportedFormat
+            }
+            let summary = try WQPatchCodec.inspect(sourceSnapshot.data)
+            try WQPatchCodec.validateImportExtension(
+                sourceSnapshot.data,
+                sourceExtension: source.pathExtension
+            )
+
+            if let existingData = knownPackages[summary.packageID] {
+                guard existingData == sourceSnapshot.data else {
+                    throw WQPatchError.duplicatePackage
+                }
+                continue
+            }
+
+            let packageExtension = summary.isPasswordProtected ? "3105pass" : "3105"
+            let baseName = safeFilename(source.deletingPathExtension().lastPathComponent)
+            var suffix = 1
+            while true {
+                let filename = suffix == 1
+                    ? "\(baseName).\(packageExtension)"
+                    : "\(baseName)-\(suffix).\(packageExtension)"
+                if try SecurePatchFileSystem.createSupportFileIfAbsent(
+                    sourceSnapshot.data,
+                    name: filename,
+                    directory: destination,
+                    mode: 0o600
+                ) {
+                    migrated.append(destination.appendingPathComponent(filename))
+                    knownPackages[summary.packageID] = sourceSnapshot.data
+                    break
+                }
+                suffix += 1
+            }
+        }
+        return migrated
+    }
+
     static func createPackage(
         for project: WQPatchProject,
         password: String?,
@@ -1155,6 +1265,8 @@ enum WQPatchTransaction {
         let replacementDigest: Data
         var recoveryFile: String?
         var recoveryMode: UInt16?
+        var recoveryDigest: Data? = nil
+        var recoveryExisted: Bool? = nil
     }
 
     private struct TargetPath: Codable, Hashable {
@@ -1166,6 +1278,113 @@ enum WQPatchTransaction {
         let bundleID: String
         let relativePath: String
         let preexistingIdentity: WQPatchDirectoryIdentity?
+    }
+
+    private struct ApplyPreviewSnapshot: Codable, Equatable {
+        let bundleID: String
+        let relativePath: String
+        let kind: String
+        let existed: Bool
+        let digest: Data?
+        let mode: UInt16?
+        let directoryIdentity: WQPatchDirectoryIdentity?
+
+        var key: String { "\(kind)\0\(bundleID)\0\(relativePath)" }
+    }
+
+    /// Identity (device/inode) of a real container root at preview time.
+    /// Binding it into the receipt means a preview taken on root A cannot be
+    /// executed on root B, even if both roots hold identical content and both
+    /// merely have the expected iOS container path shape.
+    private struct RootSnapshot: Codable, Equatable {
+        let bundleID: String
+        let identity: WQPatchDirectoryIdentity
+    }
+
+    private struct ApplyPreviewReceipt: Codable, Equatable {
+        let projectID: UUID
+        let projectDigest: Data
+        let roots: [RootSnapshot]
+        let snapshots: [ApplyPreviewSnapshot]
+    }
+
+    private struct RestorePreviewTargetSnapshot: Codable, Equatable {
+        let bundleID: String
+        let relativePath: String
+        let classification: String
+        let existed: Bool
+        let digest: Data?
+        let mode: UInt16?
+        let identity: WQPatchFileIdentity?
+
+        var key: String { "\(bundleID)\0\(relativePath)" }
+        var fingerprint: String {
+            var data = Data()
+            for value in [bundleID, relativePath, classification, existed ? "present" : "missing"] {
+                data.append(contentsOf: value.utf8)
+                data.append(0)
+            }
+            if let digest { data.append(digest) }
+            data.append(0)
+            if let mode { data.append(contentsOf: String(mode).utf8) }
+            data.append(0)
+            if let identity {
+                data.append(contentsOf: "\(identity.device):\(identity.inode)".utf8)
+            }
+            return WQPatchCodec.digest(data).base64EncodedString()
+        }
+    }
+
+    private struct RestorePreviewBackupSnapshot: Codable, Equatable {
+        let name: String
+        let digest: Data
+        let identity: WQPatchFileIdentity
+    }
+
+    private struct RestorePreviewReceipt: Codable, Equatable {
+        let projectID: UUID
+        let transactionID: UUID
+        let transactionDirectoryIdentity: WQPatchDirectoryIdentity
+        let journalDigest: Data
+        let journalIdentity: WQPatchFileIdentity
+        let backups: [RestorePreviewBackupSnapshot]
+        let targets: [RestorePreviewTargetSnapshot]
+        let roots: [RootSnapshot]
+        let allowChangedTargets: Bool
+    }
+
+    private struct LegacyRestoreDirectorySnapshot: Codable, Equatable {
+        let bundleID: String
+        let relativePath: String
+        let identity: WQPatchDirectoryIdentity
+    }
+
+    private struct LegacyRestoreJournalSnapshot: Codable, Equatable {
+        let transactionID: UUID
+        let status: Legacy3105Status
+        let digest: Data
+        let identity: WQPatchFileIdentity
+    }
+
+    private struct LegacyRestorePreviewReceipt: Codable, Equatable {
+        let projectID: UUID
+        let projectDigest: Data
+        let transactionID: UUID
+        let legacyRootIdentity: WQPatchDirectoryIdentity
+        let legacyProjectDirectoryIdentity: WQPatchDirectoryIdentity
+        let transactionDirectoryIdentity: WQPatchDirectoryIdentity
+        let journals: [LegacyRestoreJournalSnapshot]
+        let backups: [RestorePreviewBackupSnapshot]
+        let targets: [RestorePreviewTargetSnapshot]
+        let directories: [LegacyRestoreDirectorySnapshot]
+        let roots: [RootSnapshot]
+        let allowChangedTargets: Bool
+    }
+
+    private struct LegacyRestoreReadState {
+        let receipt: LegacyRestorePreviewReceipt
+        let journal: Legacy3105Journal
+        let canAdopt: Bool
     }
 
     private struct CreatedDirectory: Codable, Equatable {
@@ -1194,7 +1413,43 @@ enum WQPatchTransaction {
         var directoryPlan: [DirectoryPlanEntry]?
         var createdDirectoryIdentities: [CreatedDirectory]?
         var integrityTag: Data?
+        var legacySource: Bool? = nil
         var pendingDirectoryTarget: TargetPath?
+    }
+
+    private enum Legacy3105Status: String, Codable, Equatable {
+        case prepared
+        case applied
+        case rolledBack
+        case restored
+    }
+
+    private struct Legacy3105Record: Codable, Equatable {
+        let ruleID: UUID
+        let bundleID: String
+        let relativePath: String
+        let containerFingerprint: Data
+        let originalExisted: Bool
+        let backupFilename: String?
+        let originalDigest: Data?
+        let replacementDigest: Data
+        let appliedFilename: String?
+    }
+
+    private struct Legacy3105DirectoryRecord: Codable, Equatable {
+        let bundleID: String
+        let relativePath: String
+        let containerFingerprint: Data
+    }
+
+    private struct Legacy3105Journal: Codable, Equatable {
+        let schemaVersion: Int
+        let transactionID: UUID
+        let projectID: UUID
+        let createdAt: Date
+        var status: Legacy3105Status
+        let records: [Legacy3105Record]
+        let createdDirectories: [Legacy3105DirectoryRecord]?
     }
 
     private struct RestoreAttempt: Codable {
@@ -1203,6 +1458,7 @@ enum WQPatchTransaction {
     }
 
     private static let journalName = "journal.plist"
+    private static let legacyMigrationStagingPrefix = ".legacy-migration-"
     private static let minimumJournalSchemaVersion = 1
     private static let schemaVersion = 5
     private static let maximumJournalBytes = 32 * 1_024 * 1_024
@@ -1221,12 +1477,24 @@ enum WQPatchTransaction {
     static func setTestJournalKeyStore(_ keyStore: WQPatchJournalKeyStore?) {
         testJournalKeyStore = keyStore
     }
+
+    /// Test-only hook invoked inside atomicReplace/removeFile immediately
+    /// before the final operation on the destination, so tests can swap the
+    /// destination in exactly the window the quarantine pattern must close.
+    static var testBeforeFinalReplace: (() throws -> Void)?
+    static var testAfterLegacyMigrationJournalWrite: (() -> Void)?
+    static var testBeforeUnlinkVerified: ((Int32, String) -> Void)?
+    static var testNextDirectorySyncError: Int32?
+    static var testBeforeDirectoryRename: ((Int32, String, String) throws -> Void)?
+    static var testAfterDirectoryRename: ((Int32, String, String) throws -> Void)?
+    static var testAfterLegacyPreviewFirstRead: (() -> Void)?
 #endif
 
     static func apply(
         project: WQPatchProject,
         containerRoot: URL,
         backupRoot: URL,
+        expectedPreviewToken: String? = nil,
         sourceRuleID: UUID? = nil,
         beforeWrite: ((Int) throws -> Void)? = nil,
         beforeDirectoryCreate: ((Int) throws -> Void)? = nil,
@@ -1244,6 +1512,7 @@ enum WQPatchTransaction {
             project: project,
             containerRoots: [bundleID: containerRoot],
             backupRoot: backupRoot,
+            expectedPreviewToken: expectedPreviewToken,
             sourceRuleID: sourceRuleID,
             beforeWrite: beforeWrite,
             beforeDirectoryCreate: beforeDirectoryCreate,
@@ -1259,6 +1528,7 @@ enum WQPatchTransaction {
         project: WQPatchProject,
         containerRoots: [String: URL],
         backupRoot: URL,
+        expectedPreviewToken: String? = nil,
         sourceRuleID: UUID? = nil,
         beforeWrite: ((Int) throws -> Void)? = nil,
         beforeDirectoryCreate: ((Int) throws -> Void)? = nil,
@@ -1285,6 +1555,7 @@ enum WQPatchTransaction {
                 project: project,
                 containerRoots: containerRoots,
                 backupRoot: backupRoot,
+                expectedPreviewToken: expectedPreviewToken,
                 sourceRuleID: sourceRuleID,
                 beforeWrite: beforeWrite,
                 beforeDirectoryCreate: beforeDirectoryCreate,
@@ -1295,6 +1566,488 @@ enum WQPatchTransaction {
                 fileManager: fileManager
             )
         }
+    }
+
+    private static func applyPreviewSnapshots(
+        project: WQPatchProject,
+        roots: [String: URL]
+    ) throws -> [ApplyPreviewSnapshot] {
+        var snapshots: [ApplyPreviewSnapshot] = []
+        for target in try requiredDirectories(for: project) {
+            guard let root = roots[target.bundleID] else { throw WQPatchError.invalidBundle }
+            let identity = try SecurePatchFileSystem.directoryIdentity(
+                relativePath: target.relativePath,
+                root: root
+            )
+            snapshots.append(ApplyPreviewSnapshot(
+                bundleID: target.bundleID,
+                relativePath: target.relativePath,
+                kind: "directory",
+                existed: identity != nil,
+                digest: nil,
+                mode: nil,
+                directoryIdentity: identity
+            ))
+        }
+        for rule in project.rules {
+            guard let root = roots[rule.bundleID] else { throw WQPatchError.invalidBundle }
+            try SecurePatchFileSystem.validateWritableParents(for: [rule.relativePath], root: root)
+            let current = try SecurePatchFileSystem.readFile(
+                relativePath: rule.relativePath,
+                root: root,
+                allowMissing: true
+            )
+            snapshots.append(ApplyPreviewSnapshot(
+                bundleID: rule.bundleID,
+                relativePath: rule.relativePath,
+                kind: "file",
+                existed: current != nil,
+                digest: current.map { WQPatchCodec.digest($0.data) },
+                mode: current?.mode,
+                directoryIdentity: nil
+            ))
+        }
+        return snapshots
+    }
+
+    private static func applyProjectDefinitionDigest(_ project: WQPatchProject) -> Data {
+        var data = Data()
+        func append(_ value: String) {
+            data.append(contentsOf: value.utf8)
+            data.append(0)
+        }
+        append(project.id.uuidString)
+        append(project.name)
+        append(project.author)
+        append(project.isPrivate ? "private" : "public")
+        for directory in project.directories.sorted(by: {
+            $0.bundleID == $1.bundleID
+                ? $0.relativePath < $1.relativePath
+                : $0.bundleID < $1.bundleID
+        }) {
+            append("directory")
+            append(directory.bundleID)
+            append(directory.relativePath)
+        }
+        for rule in project.rules {
+            append("file")
+            append(rule.id.uuidString)
+            append(rule.bundleID)
+            append(rule.relativePath)
+            data.append(WQPatchCodec.digest(rule.replacementData))
+        }
+        return WQPatchCodec.digest(data)
+    }
+
+    // Preview tokens must survive an app restart (a confirmed preview may
+    // be executed by a later process), so they are authenticated envelopes,
+    // not in-process registrations and not bare serialized receipts.
+    //
+    // Threat: whoever holds a token could otherwise edit the receipt it
+    // carries -- above all flipping allowChangedTargets to fabricate the
+    // user's consent to overwrite modified files, or swapping root/target
+    // snapshots. The HMAC tag makes any such alteration, or outright
+    // forgery, resolve to stalePreview. Integrity of the token still is
+    // not consent: consent is the preview this app issued and the user
+    // confirmed; the tag only proves the receipt is that preview, intact.
+    //
+    // The tag reuses the journal integrity key when present. A preview never
+    // creates persistent state: before the first journal exists, tokens use
+    // a process-local key and therefore become stale when the process exits.
+    // Domain separation keeps preview tags distinct from journal tags and
+    // Apply, Restore, and legacy-adoption tokens distinct from one another.
+    private struct PreviewTokenEnvelope: Codable {
+        let version: Int
+        let kind: String
+        let nonce: UUID
+        let issuedAtMilliseconds: Int64
+        let receiptData: Data
+        let tag: Data
+    }
+
+    private struct ConsumedPreviewNonce: Codable {
+        let nonce: UUID
+        let expiresAtMilliseconds: Int64
+    }
+
+    private static let previewTokenLifetime: TimeInterval = 30 * 60
+    private static let consumedPreviewNoncesName = "consumed-preview-nonces.plist"
+    private static let volatilePreviewTokenKeyLock = NSLock()
+    private static var volatilePreviewTokenKey: Data?
+
+    private static func previewTokenAuthenticationKey() throws -> Data {
+        do {
+            return try readJournalIntegrityKey()
+        } catch WQPatchError.journalKeyMissing {
+            volatilePreviewTokenKeyLock.lock()
+            defer { volatilePreviewTokenKeyLock.unlock() }
+            if let volatilePreviewTokenKey { return volatilePreviewTokenKey }
+            var key = Data(count: 32)
+            let result = key.withUnsafeMutableBytes {
+                guard let baseAddress = $0.baseAddress else { return errSecParam }
+                return SecRandomCopyBytes(kSecRandomDefault, $0.count, baseAddress)
+            }
+            guard result == errSecSuccess else {
+                throw WQPatchError.journalKeychainFailure(result)
+            }
+            volatilePreviewTokenKey = key
+            return key
+        }
+    }
+
+    private static func previewTokenPayload(
+        kind: String,
+        nonce: UUID,
+        issuedAtMilliseconds: Int64,
+        receiptData: Data
+    ) -> Data {
+        var payload = Data()
+        for value in ["WQPatchPreviewToken.v1", kind, nonce.uuidString] {
+            payload.append(contentsOf: value.utf8)
+            payload.append(0)
+        }
+        var issuedAt = issuedAtMilliseconds.bigEndian
+        withUnsafeBytes(of: &issuedAt) { payload.append(contentsOf: $0) }
+        payload.append(receiptData)
+        return payload
+    }
+
+    private static func makePreviewToken<Receipt: Codable>(
+        kind: String,
+        receipt: Receipt
+    ) throws -> String {
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        let receiptData = try encoder.encode(receipt)
+        guard receiptData.count <= 256 * 1024 else {
+            throw WQPatchError.journalStructureInvalid
+        }
+        let nonce = UUID()
+        let issuedAtMilliseconds = Int64(Date().timeIntervalSince1970 * 1_000)
+        let payload = previewTokenPayload(
+            kind: kind,
+            nonce: nonce,
+            issuedAtMilliseconds: issuedAtMilliseconds,
+            receiptData: receiptData
+        )
+        let tag = Data(HMAC<SHA256>.authenticationCode(
+            for: payload,
+            using: SymmetricKey(data: try previewTokenAuthenticationKey())
+        ))
+        let envelope = PreviewTokenEnvelope(
+            version: 1,
+            kind: kind,
+            nonce: nonce,
+            issuedAtMilliseconds: issuedAtMilliseconds,
+            receiptData: receiptData,
+            tag: tag
+        )
+        let data = try encoder.encode(envelope)
+        guard data.count <= 512 * 1024 else {
+            throw WQPatchError.journalStructureInvalid
+        }
+        return data.base64EncodedString()
+    }
+
+    /// Records a token nonce as consumed so the same token cannot execute
+    /// twice, even across processes. The caller must already hold the
+    /// transaction lock for backupRoot (applyLocked/restoreLocked do);
+    /// this must not re-acquire it. Expired nonces are purged on each use.
+    private static func consumePreviewNonce(
+        _ nonce: UUID,
+        expiresAtMilliseconds: Int64,
+        backupRoot: URL
+    ) throws {
+        var consumed: [ConsumedPreviewNonce] = []
+        let nonceFile = backupRoot.appendingPathComponent(consumedPreviewNoncesName)
+        if FileManager.default.fileExists(atPath: nonceFile.path) {
+            let data = try SecurePatchFileSystem.readSupportFile(
+                name: consumedPreviewNoncesName,
+                directory: backupRoot,
+                maximumBytes: 1024 * 1024
+            ).data
+            guard let decoded = try? PropertyListDecoder().decode(
+                [ConsumedPreviewNonce].self,
+                from: data
+            ) else {
+                throw WQPatchError.recoveryRequired
+            }
+            consumed = decoded
+        }
+        let nowMilliseconds = Int64(Date().timeIntervalSince1970 * 1_000)
+        consumed.removeAll { $0.expiresAtMilliseconds <= nowMilliseconds }
+        guard !consumed.contains(where: { $0.nonce == nonce }) else {
+            throw WQPatchError.stalePreview
+        }
+        consumed.append(ConsumedPreviewNonce(
+            nonce: nonce,
+            expiresAtMilliseconds: expiresAtMilliseconds
+        ))
+        // Bound the file; dropping the soonest-to-expire nonces only reopens
+        // replay for tokens whose receipt must still match current state
+        // exactly and which expire within the token lifetime anyway.
+        if consumed.count > 4_096 {
+            consumed.sort { $0.expiresAtMilliseconds < $1.expiresAtMilliseconds }
+            consumed.removeFirst(consumed.count - 4_096)
+        }
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        try SecurePatchFileSystem.writeSupportFile(
+            try encoder.encode(consumed),
+            name: consumedPreviewNoncesName,
+            directory: backupRoot,
+            mode: 0o600
+        )
+    }
+
+    private static func decodePreviewToken<Receipt: Codable>(
+        _ token: String,
+        kind: String,
+        backupRoot: URL
+    ) throws -> Receipt {
+        guard let data = Data(base64Encoded: token),
+              data.count <= 512 * 1024,
+              let envelope = try? PropertyListDecoder().decode(
+                PreviewTokenEnvelope.self,
+                from: data
+              ),
+              envelope.version == 1,
+              envelope.kind == kind,
+              envelope.tag.count == 32,
+              envelope.receiptData.count <= 256 * 1024 else {
+            throw WQPatchError.stalePreview
+        }
+        let nowMilliseconds = Int64(Date().timeIntervalSince1970 * 1_000)
+        // Reject expired tokens and implausibly future-dated ones (small
+        // clock skew is tolerated); both need a fresh preview. Bounds are
+        // checked before any arithmetic on the untrusted timestamp.
+        guard envelope.issuedAtMilliseconds <= nowMilliseconds + 5 * 60 * 1_000,
+              envelope.issuedAtMilliseconds
+                >= nowMilliseconds - Int64(previewTokenLifetime * 1_000) else {
+            throw WQPatchError.stalePreview
+        }
+        let expiresAtMilliseconds = envelope.issuedAtMilliseconds
+            + Int64(previewTokenLifetime * 1_000)
+        let key: Data
+        do {
+            key = try previewTokenAuthenticationKey()
+        } catch {
+            // Without the app's journal key the token cannot be verified;
+            // fail closed as a stale preview rather than trusting it.
+            throw WQPatchError.stalePreview
+        }
+        let payload = previewTokenPayload(
+            kind: envelope.kind,
+            nonce: envelope.nonce,
+            issuedAtMilliseconds: envelope.issuedAtMilliseconds,
+            receiptData: envelope.receiptData
+        )
+        guard HMAC<SHA256>.isValidAuthenticationCode(
+            envelope.tag,
+            authenticating: payload,
+            using: SymmetricKey(data: key)
+        ), let receipt = try? PropertyListDecoder().decode(
+            Receipt.self,
+            from: envelope.receiptData
+        ) else {
+            throw WQPatchError.stalePreview
+        }
+        try consumePreviewNonce(
+            envelope.nonce,
+            expiresAtMilliseconds: expiresAtMilliseconds,
+            backupRoot: backupRoot
+        )
+        return receipt
+    }
+
+    private static func rootSnapshots(_ roots: [String: URL]) throws -> [RootSnapshot] {
+        try roots.keys.sorted().map { bundleID in
+            guard let root = roots[bundleID] else { throw WQPatchError.invalidBundle }
+            return RootSnapshot(
+                bundleID: bundleID,
+                identity: try SecurePatchFileSystem.directoryIdentity(at: root)
+            )
+        }
+    }
+
+    private static func validateRootSnapshots(
+        _ snapshots: [RootSnapshot],
+        expectedBundleIDs: [String]
+    ) throws {
+        let bundleIDs = snapshots.map(\.bundleID)
+        guard bundleIDs.count == expectedBundleIDs.count,
+              Set(bundleIDs).count == bundleIDs.count,
+              Set(bundleIDs) == Set(expectedBundleIDs) else {
+            throw WQPatchError.stalePreview
+        }
+    }
+
+    private static func makeApplyPreviewToken(
+        project: WQPatchProject,
+        snapshots: [ApplyPreviewSnapshot],
+        roots: [String: URL]
+    ) throws -> String {
+        let receipt = ApplyPreviewReceipt(
+            projectID: project.id,
+            projectDigest: applyProjectDefinitionDigest(project),
+            roots: try rootSnapshots(roots),
+            snapshots: snapshots
+        )
+        return try makePreviewToken(kind: "apply", receipt: receipt)
+    }
+
+    private static func decodeApplyPreviewToken(
+        _ token: String,
+        project: WQPatchProject,
+        backupRoot: URL
+    ) throws -> ApplyPreviewReceipt {
+        let receipt: ApplyPreviewReceipt = try decodePreviewToken(
+            token,
+            kind: "apply",
+            backupRoot: backupRoot
+        )
+        guard receipt.projectID == project.id,
+              receipt.projectDigest == applyProjectDefinitionDigest(project) else {
+            throw WQPatchError.stalePreview
+        }
+        try validateRootSnapshots(receipt.roots, expectedBundleIDs: project.allBundleIdentifiers)
+        let keys = receipt.snapshots.map(\.key)
+        let expectedCount = try requiredDirectories(for: project).count + project.rules.count
+        guard receipt.snapshots.count == expectedCount, Set(keys).count == keys.count else {
+            throw WQPatchError.stalePreview
+        }
+        return receipt
+    }
+
+    static func previewApply(
+        project: WQPatchProject,
+        containerRoots: [String: URL],
+        backupRoot: URL,
+        fileManager: FileManager = .default
+    ) throws -> [[String: Any]] {
+        try WQPatchCodec.validate(project)
+        guard !project.rules.isEmpty || !project.directories.isEmpty else {
+            throw WQPatchError.invalidProject
+        }
+        let roots = try canonicalRoots(containerRoots, for: project.allBundleIdentifiers)
+        var previews: [[String: Any]] = []
+        var snapshots: [ApplyPreviewSnapshot] = []
+
+        for target in try requiredDirectories(for: project) {
+            var preview: [String: Any] = [
+                "bundleID": target.bundleID,
+                "relativePath": target.relativePath,
+                "kind": "directory"
+            ]
+            do {
+                guard let root = roots[target.bundleID] else { throw WQPatchError.invalidBundle }
+                let scopedProject = WQPatchProject(
+                    id: project.id,
+                    name: project.name,
+                    author: project.author,
+                    isPrivate: project.isPrivate,
+                    createdAt: project.createdAt,
+                    updatedAt: project.updatedAt,
+                    bundleIdentifiers: [target.bundleID],
+                    directories: [WQPatchDirectory(
+                        id: UUID(),
+                        bundleID: target.bundleID,
+                        relativePath: target.relativePath
+                    )],
+                    rules: []
+                )
+                try ensureNoActiveTransaction(
+                    project: scopedProject,
+                    sourceRuleID: nil,
+                    backupRoot: backupRoot,
+                    fileManager: fileManager
+                )
+                let exists = try SecurePatchFileSystem.directoryIdentity(
+                    relativePath: target.relativePath,
+                    root: root
+                )
+                snapshots.append(ApplyPreviewSnapshot(
+                    bundleID: target.bundleID,
+                    relativePath: target.relativePath,
+                    kind: "directory",
+                    existed: exists != nil,
+                    digest: nil,
+                    mode: nil,
+                    directoryIdentity: exists
+                ))
+                if exists == nil {
+                    try SecurePatchFileSystem.validateWritableParents(
+                        for: [target.relativePath],
+                        root: root
+                    )
+                }
+                preview["classification"] = exists ? "existing_directory" : "new_directory"
+            } catch {
+                preview["classification"] = "conflict"
+                preview["reason"] = error.localizedDescription
+            }
+            previews.append(preview)
+        }
+
+        for rule in project.rules {
+            var preview: [String: Any] = [
+                "bundleID": rule.bundleID,
+                "relativePath": rule.relativePath,
+                "filename": rule.replacementFilename,
+                "kind": "file"
+            ]
+            do {
+                guard let root = roots[rule.bundleID] else { throw WQPatchError.invalidBundle }
+                let scopedProject = WQPatchProject(
+                    id: project.id,
+                    name: project.name,
+                    author: project.author,
+                    isPrivate: project.isPrivate,
+                    createdAt: project.createdAt,
+                    updatedAt: project.updatedAt,
+                    bundleIdentifiers: [rule.bundleID],
+                    directories: [],
+                    rules: [rule]
+                )
+                try ensureNoActiveTransaction(
+                    project: scopedProject,
+                    sourceRuleID: nil,
+                    backupRoot: backupRoot,
+                    fileManager: fileManager
+                )
+                try SecurePatchFileSystem.validateWritableParents(
+                    for: [rule.relativePath],
+                    root: root
+                )
+                let current = try SecurePatchFileSystem.readFile(
+                    relativePath: rule.relativePath,
+                    root: root,
+                    allowMissing: true
+                )
+                snapshots.append(ApplyPreviewSnapshot(
+                    bundleID: rule.bundleID,
+                    relativePath: rule.relativePath,
+                    kind: "file",
+                    existed: current != nil,
+                    digest: current.map { WQPatchCodec.digest($0.data) },
+                    mode: current?.mode,
+                    directoryIdentity: nil
+                ))
+                preview["classification"] = current == nil ? "new_file" : "replace_file"
+            } catch {
+                preview["classification"] = "conflict"
+                preview["reason"] = error.localizedDescription
+            }
+            previews.append(preview)
+        }
+        guard previews.allSatisfy({ ($0["classification"] as? String) != "conflict" }) else {
+            return previews
+        }
+        let token = try makeApplyPreviewToken(project: project, snapshots: snapshots, roots: roots)
+        for index in previews.indices {
+            previews[index]["previewToken"] = token
+        }
+        return previews
     }
 
     static func applyRule(
@@ -1385,6 +2138,7 @@ enum WQPatchTransaction {
         project: WQPatchProject,
         containerRoots suppliedRoots: [String: URL],
         backupRoot: URL,
+        expectedPreviewToken: String?,
         sourceRuleID: UUID?,
         beforeWrite: ((Int) throws -> Void)?,
         beforeDirectoryCreate: ((Int) throws -> Void)?,
@@ -1396,6 +2150,20 @@ enum WQPatchTransaction {
     ) throws -> WQPatchTransactionReceipt {
         let bundleIDs = project.allBundleIdentifiers
         let roots = try canonicalRoots(suppliedRoots, for: bundleIDs)
+        let previewReceipt: ApplyPreviewReceipt?
+        if let expectedPreviewToken {
+            let receipt = try decodeApplyPreviewToken(expectedPreviewToken, project: project, backupRoot: backupRoot)
+            guard try receipt.roots == rootSnapshots(roots),
+                  try receipt.snapshots == applyPreviewSnapshots(project: project, roots: roots) else {
+                throw WQPatchError.stalePreview
+            }
+            previewReceipt = receipt
+        } else {
+            previewReceipt = nil
+        }
+        let expectedSnapshots = Dictionary(
+            uniqueKeysWithValues: (previewReceipt?.snapshots ?? []).map { ($0.key, $0) }
+        )
         guard let primaryBundleID = bundleIDs.first,
               let primaryRoot = roots[primaryBundleID] else {
             throw WQPatchError.invalidBundle
@@ -1423,13 +2191,18 @@ enum WQPatchTransaction {
         }.sorted(by: targetPathSort)
         let directoryPlan = try directoryTargets.map { target -> DirectoryPlanEntry in
             guard let root = roots[target.bundleID] else { throw WQPatchError.invalidBundle }
+            let identity = try SecurePatchFileSystem.directoryIdentity(
+                relativePath: target.relativePath,
+                root: root
+            )
+            if let expected = expectedSnapshots["directory\0\(target.bundleID)\0\(target.relativePath)"],
+               expected.directoryIdentity != identity {
+                throw WQPatchError.stalePreview
+            }
             return DirectoryPlanEntry(
                 bundleID: target.bundleID,
                 relativePath: target.relativePath,
-                preexistingIdentity: try SecurePatchFileSystem.directoryIdentity(
-                    relativePath: target.relativePath,
-                    root: root
-                )
+                preexistingIdentity: identity
             )
         }
         for rule in project.rules {
@@ -1466,6 +2239,20 @@ enum WQPatchTransaction {
                     root: root,
                     allowMissing: true
                 )
+                if let expected = expectedSnapshots["file\0\(rule.bundleID)\0\(rule.relativePath)"] {
+                    let currentSnapshot = ApplyPreviewSnapshot(
+                        bundleID: rule.bundleID,
+                        relativePath: rule.relativePath,
+                        kind: "file",
+                        existed: snapshot != nil,
+                        digest: snapshot.map { WQPatchCodec.digest($0.data) },
+                        mode: snapshot?.mode,
+                        directoryIdentity: nil
+                    )
+                    guard currentSnapshot == expected else {
+                        throw WQPatchError.stalePreview
+                    }
+                }
                 let originalName: String?
                 let originalDigest: Data?
                 let originalMode: UInt16?
@@ -1633,6 +2420,8 @@ enum WQPatchTransaction {
         transactionID: UUID? = nil,
         containerRoot: URL,
         backupRoot: URL,
+        allowChangedTargets: Bool = false,
+        previewToken: String? = nil,
         beforeWrite: ((Int) throws -> Void)? = nil,
         beforeDirectoryRemoval: ((Int) throws -> Void)? = nil,
         afterDirectoryQuarantine: ((Int) throws -> Void)? = nil,
@@ -1671,6 +2460,8 @@ enum WQPatchTransaction {
             transactionID: transactionID,
             containerRoots: [bundleID: containerRoot],
             backupRoot: backupRoot,
+            allowChangedTargets: allowChangedTargets,
+            previewToken: previewToken,
             beforeWrite: beforeWrite,
             beforeDirectoryRemoval: beforeDirectoryRemoval,
             afterDirectoryQuarantine: afterDirectoryQuarantine,
@@ -1685,6 +2476,8 @@ enum WQPatchTransaction {
         transactionID: UUID? = nil,
         containerRoots: [String: URL],
         backupRoot: URL,
+        allowChangedTargets: Bool = false,
+        previewToken: String? = nil,
         beforeWrite: ((Int) throws -> Void)? = nil,
         beforeDirectoryRemoval: ((Int) throws -> Void)? = nil,
         afterDirectoryQuarantine: ((Int) throws -> Void)? = nil,
@@ -1700,6 +2493,8 @@ enum WQPatchTransaction {
                         transactionID: transactionID,
                         containerRoots: containerRoots,
                         backupRoot: backupRoot,
+                        allowChangedTargets: allowChangedTargets,
+                        previewToken: previewToken,
                         beforeWrite: beforeWrite,
                         beforeDirectoryRemoval: beforeDirectoryRemoval,
                         afterDirectoryQuarantine: afterDirectoryQuarantine,
@@ -1713,7 +2508,7 @@ enum WQPatchTransaction {
             restoreTraceError("RESTORE BODY ERROR", error: operationError)
             if let patchError = operationError as? WQPatchError {
                 switch patchError {
-                case .journalKeyMissing, .journalKeyAccessDenied, .journalKeychainFailure,
+                case .stalePreview, .journalKeyMissing, .journalKeyAccessDenied, .journalKeychainFailure,
                      .journalCorrupt, .journalTooLarge, .journalStructureInvalid:
                     throw patchError
                 default:
@@ -1747,6 +2542,8 @@ enum WQPatchTransaction {
         transactionID: UUID?,
         containerRoots suppliedRoots: [String: URL],
         backupRoot: URL,
+        allowChangedTargets: Bool,
+        previewToken: String?,
         beforeWrite: ((Int) throws -> Void)?,
         beforeDirectoryRemoval: ((Int) throws -> Void)?,
         afterDirectoryQuarantine: ((Int) throws -> Void)?,
@@ -1773,18 +2570,33 @@ enum WQPatchTransaction {
             return result
         }
 
-        guard var journal = try restoreLockedStep(
-            "validate and load active journal",
-            operation: { () throws -> Journal? in
-                try activeJournal(
-                    projectID: projectID,
-                    sourceRuleID: sourceRuleID,
-                    backupRoot: backupRoot,
-                    fileManager: fileManager,
-                    restoreDiagnostics: true
-                )
+        let loadedJournal: Journal?
+        do {
+            loadedJournal = try restoreLockedStep(
+                "validate and load active journal",
+                operation: { () throws -> Journal? in
+                    try activeJournal(
+                        projectID: projectID,
+                        sourceRuleID: sourceRuleID,
+                        backupRoot: backupRoot,
+                        fileManager: fileManager,
+                        restoreDiagnostics: true
+                    )
+                }
+            )
+        } catch let error as WQPatchError {
+            if previewToken != nil {
+                switch error {
+                case .journalCorrupt, .journalTooLarge, .journalStructureInvalid,
+                     .restoreFailed, .recoveryRequired, .targetModified:
+                    throw WQPatchError.stalePreview
+                default:
+                    break
+                }
             }
-        ) else {
+            throw error
+        }
+        guard var journal = loadedJournal else {
             restoreTrace("CONDITION FAIL: active journal not found")
             throw WQPatchError.restoreFailed
         }
@@ -1823,6 +2635,59 @@ enum WQPatchTransaction {
         restoreTrace("ROOTS: \(roots.map { "\($0.key)=\($0.value.path)" })")
         let journalFileURL = journalURL(for: journal, backupRoot: backupRoot)
         let transactionDirectory = journalFileURL.deletingLastPathComponent()
+        guard !allowChangedTargets || previewToken != nil else {
+            throw WQPatchError.stalePreview
+        }
+        let previewReceipt: RestorePreviewReceipt
+        do {
+            previewReceipt = try currentRestorePreviewReceipt(
+                projectID: projectID,
+                journal: journal,
+                journalFileURL: journalFileURL,
+                transactionDirectory: transactionDirectory,
+                roots: roots,
+                allowChangedTargets: allowChangedTargets
+            )
+            if let previewToken {
+                let expected = try decodeRestorePreviewToken(
+                    previewToken,
+                    projectID: projectID,
+                    transactionID: journal.transactionID,
+                    allowChangedTargets: allowChangedTargets,
+                    expectedBundleIDs: try journalBundleIdentifiers(journal),
+                    backupRoot: backupRoot
+                )
+                guard expected == previewReceipt,
+                      !expected.targets.contains(where: { $0.classification == "conflict" }),
+                      !allowChangedTargets || expected.targets.contains(where: { $0.classification == "modified" }) else {
+                    throw WQPatchError.stalePreview
+                }
+            }
+        } catch let error as WQPatchError {
+            if previewToken != nil {
+                switch error {
+                case .journalCorrupt, .journalTooLarge, .journalStructureInvalid,
+                     .restoreFailed, .recoveryRequired, .targetModified:
+                    throw WQPatchError.stalePreview
+                default:
+                    break
+                }
+            }
+            throw error
+        } catch {
+            throw WQPatchError.stalePreview
+        }
+        // Tokenless Restore never bypasses confirmation: allowChangedTargets
+        // without a token already threw stalePreview above, and modified or
+        // conflict targets of an applied transaction are blocked here, before
+        // any recovery snapshot or journal mutation. Prepared/applying
+        // rollback and interrupted-restore recovery are unaffected.
+        if previewToken == nil, journal.status == .applied,
+           previewReceipt.targets.contains(where: {
+               $0.classification == "modified" || $0.classification == "conflict"
+           }) {
+            throw WQPatchError.targetModified
+        }
         if journal.schemaVersion < schemaVersion {
             let legacyCreatedDirectoryTargets = try restoreLockedStep("validate legacy directory ownership") {
                 try directoryTargets(in: journal)
@@ -1842,6 +2707,9 @@ enum WQPatchTransaction {
                     transactionDirectory: transactionDirectory,
                     roots: roots
                 )
+            }
+            if previewToken != nil {
+                throw WQPatchError.stalePreview
             }
         }
         if journal.status == .prepared || journal.status == .applying {
@@ -1873,26 +2741,52 @@ enum WQPatchTransaction {
                 at: rootURL.appendingPathComponent(record.relativePath),
                 label: "target before Restore validation \(recordLabel)"
             )
-            let current = try restoreLockedStep("read current target \(recordLabel)") {
-                try SecurePatchFileSystem.readFile(
-                    relativePath: record.relativePath,
-                    root: rootURL,
-                    allowMissing: false
-                )
+            let current: SecurePatchFileSystem.FileSnapshot?
+            do {
+                current = try restoreLockedStep("read current target \(recordLabel)") {
+                    try SecurePatchFileSystem.readFile(
+                        relativePath: record.relativePath,
+                        root: rootURL,
+                        allowMissing: true
+                    )
+                }
+            } catch let patchError as WQPatchError {
+                if previewToken != nil, case .targetModified = patchError {
+                    throw WQPatchError.stalePreview
+                }
+                throw patchError
             }
             let replacementMatches = current.map {
                 WQPatchCodec.digest($0.data) == record.replacementDigest
                     && $0.mode == record.replacementMode
             } ?? false
+            let originalMatches = record.originalExisted
+                && current.map {
+                    record.originalDigest == WQPatchCodec.digest($0.data)
+                        && record.originalMode == $0.mode
+                } == true
+            let alreadyRemoved = !record.originalExisted && current == nil
+            let missingOriginal = record.originalExisted && current == nil
+            guard let confirmedTarget = previewReceipt.targets.first(where: {
+                $0.bundleID == (record.bundleID ?? journal.bundleID)
+                    && $0.relativePath == record.relativePath
+            }), restoreTargetSnapshot(
+                current,
+                record: record,
+                journal: journal,
+                classification: confirmedTarget.classification
+            ) == confirmedTarget else {
+                throw WQPatchError.stalePreview
+            }
             restoreTrace(
                 "TARGET STATE: \(recordLabel) present=\(current != nil) bytes=\(current?.data.count ?? 0) " +
                     "mode=\(current.map { String($0.mode) } ?? "nil") " +
                     "replacementDigestMatches=\(current.map { WQPatchCodec.digest($0.data) == record.replacementDigest } ?? false) " +
                     "replacementModeMatches=\(current.map { $0.mode == record.replacementMode } ?? false)"
             )
-            guard replacementMatches else {
+            guard replacementMatches || originalMatches || alreadyRemoved || missingOriginal || allowChangedTargets else {
                 restoreTrace("CONDITION FAIL: current target does not match applied replacement \(recordLabel)")
-                throw WQPatchError.targetModified
+                throw previewToken == nil ? WQPatchError.targetModified : WQPatchError.stalePreview
             }
             if record.originalExisted {
                 guard let name = record.originalBackup,
@@ -1929,25 +2823,31 @@ enum WQPatchTransaction {
             let rootURL: URL = try restoreLockedStep("resolve recovery snapshot root \(recordLabel)") {
                 try root(for: record, journal: journal, roots: roots)
             }
-            guard let current = try restoreLockedStep(
+            let current = try restoreLockedStep(
                 "read recovery snapshot target \(recordLabel)",
                 operation: {
                     try SecurePatchFileSystem.readFile(
                         relativePath: record.relativePath,
                         root: rootURL,
-                        allowMissing: false
+                        allowMissing: true
                     )
                 }
-            ) else {
-                restoreTrace("CONDITION FAIL: target missing while snapshotting for recovery \(recordLabel)")
-                throw WQPatchError.restoreFailed
+            )
+            if let current {
+                let recoveryName = "current-\(index).bin"
+                try restoreLockedStep("save recovery snapshot \(recoveryName)") {
+                    try writeSupportFile(current.data, name: recoveryName, directory: recoveryDirectory, mode: current.mode)
+                }
+                journal.records[index].recoveryFile = recoveryName
+                journal.records[index].recoveryMode = current.mode
+                journal.records[index].recoveryDigest = WQPatchCodec.digest(current.data)
+                journal.records[index].recoveryExisted = true
+            } else {
+                journal.records[index].recoveryFile = nil
+                journal.records[index].recoveryMode = nil
+                journal.records[index].recoveryDigest = nil
+                journal.records[index].recoveryExisted = false
             }
-            let recoveryName = "current-\(index).bin"
-            try restoreLockedStep("save recovery snapshot \(recoveryName)") {
-                try writeSupportFile(current.data, name: recoveryName, directory: recoveryDirectory, mode: current.mode)
-            }
-            journal.records[index].recoveryFile = recoveryName
-            journal.records[index].recoveryMode = current.mode
         }
         journal.status = .restoring
         journal.recoveryDirectoryName = recoveryDirectory.lastPathComponent
@@ -1975,16 +2875,59 @@ enum WQPatchTransaction {
                     let original = try restoreLockedStep("read restore payload \(backupName)") {
                         try readSupportFile(name: backupName, directory: transactionDirectory)
                     }
-                    try restoreLockedStep("atomically restore original file \(recordLabel)") {
-                        try SecurePatchFileSystem.atomicReplace(
-                            original,
-                            relativePath: record.relativePath,
-                            root: rootURL,
-                            expectedCurrentDigest: record.replacementDigest,
-                            expectedAbsent: false,
-                            expectedCurrentMode: record.replacementMode,
-                            mode: record.originalMode ?? 0o600
-                        )
+                    guard let confirmedBackup = previewReceipt.backups.first(where: { $0.name == backupName }),
+                          let currentBackup = try? SecurePatchFileSystem.readSupportFile(
+                            name: backupName,
+                            directory: transactionDirectory
+                          ),
+                          WQPatchCodec.digest(original) == confirmedBackup.digest,
+                          currentBackup.identity == confirmedBackup.identity,
+                          WQPatchCodec.digest(currentBackup.data) == confirmedBackup.digest else {
+                        throw WQPatchError.stalePreview
+                    }
+                    guard let confirmedTarget = previewReceipt.targets.first(where: {
+                        $0.bundleID == (record.bundleID ?? journal.bundleID)
+                            && $0.relativePath == record.relativePath
+                    }) else {
+                        throw WQPatchError.stalePreview
+                    }
+                    let currentTarget: SecurePatchFileSystem.FileSnapshot?
+                    do {
+                        currentTarget = try restoreLockedStep("recheck confirmed target \(recordLabel)") {
+                            try SecurePatchFileSystem.readFile(
+                                relativePath: record.relativePath,
+                                root: rootURL,
+                                allowMissing: true
+                            )
+                        }
+                    } catch let patchError as WQPatchError {
+                        if case .targetModified = patchError { throw WQPatchError.stalePreview }
+                        throw patchError
+                    }
+                    guard restoreTargetSnapshot(
+                        currentTarget,
+                        record: record,
+                        journal: journal,
+                        classification: confirmedTarget.classification
+                    ) == confirmedTarget else {
+                        throw WQPatchError.stalePreview
+                    }
+                    do {
+                        try restoreLockedStep("atomically restore original file \(recordLabel)") {
+                            try SecurePatchFileSystem.atomicReplace(
+                                original,
+                                relativePath: record.relativePath,
+                                root: rootURL,
+                                expectedCurrentDigest: record.recoveryDigest ?? record.replacementDigest,
+                                expectedAbsent: record.recoveryExisted == false,
+                                expectedCurrentMode: record.recoveryMode ?? record.replacementMode,
+                                expectedCurrentIdentity: currentTarget?.identity,
+                                mode: record.originalMode ?? 0o600
+                            )
+                        }
+                    } catch let patchError as WQPatchError {
+                        if case .targetModified = patchError { throw WQPatchError.stalePreview }
+                        throw patchError
                     }
                     let restoredDigest = try restoreLockedStep("verify restored file digest \(recordLabel)") {
                         try SecurePatchFileSystem.digestFile(relativePath: record.relativePath, root: rootURL)
@@ -2012,13 +2955,48 @@ enum WQPatchTransaction {
                         throw WQPatchError.restoreFailed
                     }
                 } else {
-                    try restoreLockedStep("remove newly created target \(recordLabel)") {
-                        try SecurePatchFileSystem.removeFile(
-                            relativePath: record.relativePath,
-                            root: rootURL,
-                            expectedDigest: record.replacementDigest,
-                            expectedMode: record.replacementMode
-                        )
+                    if record.recoveryExisted != false {
+                        guard let confirmedTarget = previewReceipt.targets.first(where: {
+                            $0.bundleID == (record.bundleID ?? journal.bundleID)
+                                && $0.relativePath == record.relativePath
+                        }) else {
+                            throw WQPatchError.stalePreview
+                        }
+                        let currentTarget: SecurePatchFileSystem.FileSnapshot?
+                        do {
+                            currentTarget = try restoreLockedStep("recheck confirmed target \(recordLabel)") {
+                                try SecurePatchFileSystem.readFile(
+                                    relativePath: record.relativePath,
+                                    root: rootURL,
+                                    allowMissing: true
+                                )
+                            }
+                        } catch let patchError as WQPatchError {
+                            if case .targetModified = patchError { throw WQPatchError.stalePreview }
+                            throw patchError
+                        }
+                        guard restoreTargetSnapshot(
+                            currentTarget,
+                            record: record,
+                            journal: journal,
+                            classification: confirmedTarget.classification
+                        ) == confirmedTarget else {
+                            throw WQPatchError.stalePreview
+                        }
+                        do {
+                            try restoreLockedStep("remove newly created target \(recordLabel)") {
+                                try SecurePatchFileSystem.removeFile(
+                                    relativePath: record.relativePath,
+                                    root: rootURL,
+                                    expectedDigest: record.recoveryDigest ?? record.replacementDigest,
+                                    expectedMode: record.recoveryMode ?? record.replacementMode,
+                                    expectedIdentity: currentTarget?.identity
+                                )
+                            }
+                        } catch let patchError as WQPatchError {
+                            if case .targetModified = patchError { throw WQPatchError.stalePreview }
+                            throw patchError
+                        }
                     }
                 }
             }
@@ -2077,6 +3055,8 @@ enum WQPatchTransaction {
                     for index in journal.records.indices {
                         journal.records[index].recoveryFile = nil
                         journal.records[index].recoveryMode = nil
+                        journal.records[index].recoveryDigest = nil
+                        journal.records[index].recoveryExisted = nil
                     }
                     try restoreLockedStep("persist journal after Restore rollback") {
                         try writeJournal(&journal, to: journalFileURL)
@@ -2092,6 +3072,10 @@ enum WQPatchTransaction {
 #if WQPATCH_TESTING
                 restoreTrace("LAST RESTORE STEP COMPLETED BEFORE SECONDARY FAILURE: \(lastCompletedRestoreStep)")
 #endif
+                if let patchError = operationError as? WQPatchError,
+                   case .stalePreview = patchError {
+                    throw WQPatchError.stalePreview
+                }
                 throw WQPatchError.recoveryRequired
             }
             if operationError is DirectoryRemovalFailure {
@@ -2132,6 +3116,29 @@ enum WQPatchTransaction {
     }
 
     static func backupInventory(
+        projectID: UUID,
+        projectName: String,
+        packagePath: String,
+        backupRoots: [URL],
+        fileManager: FileManager = .default
+    ) throws -> [[String: Any]] {
+        var inventory: [[String: Any]] = []
+        for root in backupRoots {
+            let perRoot = try SecurePatchFileSystem.withReadTransactionLock(at: root) {
+                try backupInventoryUnlocked(
+                    projectID: projectID,
+                    projectName: projectName,
+                    packagePath: packagePath,
+                    backupRoots: [root],
+                    fileManager: fileManager
+                )
+            }
+            inventory.append(contentsOf: perRoot)
+        }
+        return inventory
+    }
+
+    private static func backupInventoryUnlocked(
         projectID: UUID,
         projectName: String,
         packagePath: String,
@@ -2230,13 +3237,23 @@ enum WQPatchTransaction {
                         )
                         try SecurePatchFileSystem.validateDirectory(recoveryDirectory)
                         for record in journal.records {
+                            let recoveryExisted = record.recoveryExisted ?? (record.recoveryFile != nil)
+                            if !recoveryExisted {
+                                guard record.recoveryFile == nil,
+                                      record.recoveryMode == nil,
+                                      record.recoveryDigest == nil else {
+                                    throw WQPatchError.recoveryRequired
+                                }
+                                continue
+                            }
                             guard let recoveryName = record.recoveryFile,
-                                  let recoveryMode = record.recoveryMode,
-                                  WQPatchCodec.digest(try readSupportFile(
-                                    name: recoveryName,
-                                    directory: recoveryDirectory
-                                  )) == record.replacementDigest,
-                                  recoveryMode == record.replacementMode else {
+                                  let recoveryMode = record.recoveryMode else {
+                                throw WQPatchError.recoveryRequired
+                            }
+                            let recovery = try readSupportFile(name: recoveryName, directory: recoveryDirectory)
+                            let expectedDigest = record.recoveryDigest ?? record.replacementDigest
+                            guard WQPatchCodec.digest(recovery) == expectedDigest,
+                                  record.recoveryDigest != nil || recoveryMode == record.replacementMode else {
                                 throw WQPatchError.recoveryRequired
                             }
                         }
@@ -2419,6 +3436,582 @@ enum WQPatchTransaction {
         return (details.status, details.receipt.transactionID.uuidString)
     }
 
+    static func adoptLegacy3105Transaction(
+        project: WQPatchProject,
+        containerRoots: [String: URL],
+        legacyBackupRoot: URL,
+        backupRoot: URL,
+        otherBackupRoots: [URL] = [],
+        expectedLegacyPreviewToken: String? = nil,
+        fileManager: FileManager = .default
+    ) throws -> Bool {
+        try WQPatchCodec.validate(project)
+        let roots = try canonicalRoots(containerRoots, for: project.allBundleIdentifiers)
+        let legacyRoot = legacyBackupRoot.standardizedFileURL
+        var rootInfo = stat()
+        guard legacyRoot.path.withCString({ lstat($0, &rootInfo) }) == 0 else {
+            if errno == ENOENT { return false }
+            throw WQPatchError.legacyMigrationUnsafe
+        }
+        guard rootInfo.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else {
+            throw WQPatchError.legacyMigrationUnsafe
+        }
+        try SecurePatchFileSystem.validateDirectory(legacyRoot)
+
+        let legacyProjectDirectory = legacyRoot.appendingPathComponent(project.id.uuidString, isDirectory: true)
+        var projectInfo = stat()
+        guard legacyProjectDirectory.path.withCString({ lstat($0, &projectInfo) }) == 0 else {
+            if errno == ENOENT { return false }
+            throw WQPatchError.legacyMigrationUnsafe
+        }
+        guard projectInfo.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else {
+            throw WQPatchError.legacyMigrationUnsafe
+        }
+        try SecurePatchFileSystem.validateDirectory(legacyProjectDirectory)
+
+        // Legacy journals are unauthenticated, so everything read here is
+        // only a filter: the decisive revalidation runs again under the
+        // transaction lock below, before anything is signed or copied, and
+        // the adopted journal keeps legacySource provenance.
+        func scanLegacyJournals() throws -> [(directory: URL, journal: Legacy3105Journal)] {
+            let transactionDirectories = try fileManager.contentsOfDirectory(
+                at: legacyProjectDirectory,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            )
+            var journals: [(directory: URL, journal: Legacy3105Journal)] = []
+            for directory in transactionDirectories {
+                guard UUID(uuidString: directory.lastPathComponent) != nil else { continue }
+                let values = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                guard values.isDirectory == true, values.isSymbolicLink != true else {
+                    throw WQPatchError.legacyMigrationUnsafe
+                }
+                try SecurePatchFileSystem.validateDirectory(directory)
+                guard let journalData = try SecurePatchFileSystem.readFile(
+                    relativePath: "journal.plist",
+                    root: directory,
+                    allowMissing: true
+                )?.data else {
+                    continue
+                }
+                let journal: Legacy3105Journal
+                do {
+                    journal = try PropertyListDecoder().decode(Legacy3105Journal.self, from: journalData)
+                } catch {
+                    throw WQPatchError.legacyMigrationUnsafe
+                }
+                guard journal.schemaVersion == 2,
+                      journal.transactionID == UUID(uuidString: directory.lastPathComponent),
+                      journal.projectID == project.id else {
+                    throw WQPatchError.legacyMigrationUnsafe
+                }
+                journals.append((directory, journal))
+            }
+            return journals
+        }
+
+        // An older applied/prepared transaction must never be resurrected
+        // when a later transaction (restored, rolled back, or any other)
+        // superseded it; equal timestamps with a terminal state are
+        // ambiguous and also rejected.
+        func validateNotSuperseded(
+            _ candidate: (directory: URL, journal: Legacy3105Journal),
+            among journals: [(directory: URL, journal: Legacy3105Journal)]
+        ) throws {
+            for other in journals where other.journal.transactionID != candidate.journal.transactionID {
+                if other.journal.createdAt > candidate.journal.createdAt {
+                    throw WQPatchError.legacyMigrationUnsafe
+                }
+                if other.journal.createdAt == candidate.journal.createdAt,
+                   other.journal.status == .restored || other.journal.status == .rolledBack {
+                    throw WQPatchError.legacyMigrationUnsafe
+                }
+            }
+        }
+
+        let scannedJournals = try scanLegacyJournals()
+        var candidate: (directory: URL, journal: Legacy3105Journal)?
+        for entry in scannedJournals {
+            guard entry.journal.status == .applied || entry.journal.status == .prepared else { continue }
+            guard case nil = candidate else { throw WQPatchError.legacyMigrationUnsafe }
+            candidate = entry
+        }
+        guard let candidate else { return false }
+        try validateNotSuperseded(candidate, among: scannedJournals)
+        guard !project.rules.isEmpty else {
+            throw WQPatchError.legacyMigrationUnsafe
+        }
+
+        let destinationTransaction = backupRoot
+            .appendingPathComponent(project.id.uuidString, isDirectory: true)
+            .appendingPathComponent(candidate.journal.transactionID.uuidString, isDirectory: true)
+        if fileManager.fileExists(atPath: destinationTransaction.path) { return false }
+
+        let rulesByID = Dictionary(uniqueKeysWithValues: project.rules.map { ($0.id, $0) })
+        guard rulesByID.count == project.rules.count,
+              candidate.journal.records.count == project.rules.count else {
+            throw WQPatchError.legacyMigrationUnsafe
+        }
+        let requiredDirectories = try requiredDirectories(for: project)
+        let requiredDirectoryKeys = Set(requiredDirectories.map { "\($0.bundleID)\0\($0.relativePath)" })
+        var seenDirectoryKeys = Set<String>()
+        let legacyFingerprint: (URL) -> Data = { root in
+            WQPatchCodec.digest(Data(PatchPathValidator.canonicalFileURL(root).path.utf8))
+        }
+        for directory in candidate.journal.createdDirectories ?? [] {
+            guard try WQPatchCodec.canonicalBundle(directory.bundleID) == directory.bundleID,
+                  try WQPatchCodec.canonicalRelative(directory.relativePath) == directory.relativePath,
+                  let root = roots[directory.bundleID],
+                  legacyFingerprint(root) == directory.containerFingerprint else {
+                throw WQPatchError.legacyMigrationUnsafe
+            }
+            let key = "\(directory.bundleID)\0\(directory.relativePath)"
+            guard requiredDirectoryKeys.contains(key), seenDirectoryKeys.insert(key).inserted else {
+                throw WQPatchError.legacyMigrationUnsafe
+            }
+        }
+
+        var preparedRecords: [(rule: WQPatchRule, originalData: Data?, originalMode: UInt16?)] = []
+        var seenRuleIDs = Set<UUID>()
+        for legacyRecord in candidate.journal.records {
+            guard seenRuleIDs.insert(legacyRecord.ruleID).inserted,
+                  let rule = rulesByID[legacyRecord.ruleID],
+                  rule.bundleID == legacyRecord.bundleID,
+                  try WQPatchCodec.canonicalBundle(legacyRecord.bundleID) == legacyRecord.bundleID,
+                  try WQPatchCodec.canonicalRelative(legacyRecord.relativePath) == legacyRecord.relativePath,
+                  rule.relativePath == legacyRecord.relativePath,
+                  WQPatchCodec.digest(rule.replacementData) == legacyRecord.replacementDigest,
+                  let root = roots[legacyRecord.bundleID],
+                  legacyFingerprint(root) == legacyRecord.containerFingerprint else {
+                throw WQPatchError.legacyMigrationUnsafe
+            }
+
+            var originalData: Data?
+            var originalMode: UInt16?
+            if legacyRecord.originalExisted {
+                guard let backupName = legacyRecord.backupFilename,
+                      backupName == "\(legacyRecord.ruleID.uuidString).original",
+                      !backupName.isEmpty,
+                      backupName != ".",
+                      backupName != "..",
+                      !backupName.contains("/"),
+                      !backupName.contains("\\"),
+                      let snapshot = try SecurePatchFileSystem.readFile(
+                        relativePath: backupName,
+                        root: candidate.directory,
+                        allowMissing: false
+                      ),
+                      let expectedDigest = legacyRecord.originalDigest,
+                      WQPatchCodec.digest(snapshot.data) == expectedDigest else {
+                    throw WQPatchError.legacyMigrationUnsafe
+                }
+                originalData = snapshot.data
+                originalMode = snapshot.mode
+            } else if legacyRecord.backupFilename != nil || legacyRecord.originalDigest != nil {
+                throw WQPatchError.legacyMigrationUnsafe
+            }
+
+            if let appliedName = legacyRecord.appliedFilename {
+                guard !appliedName.isEmpty,
+                      appliedName == "\(legacyRecord.ruleID.uuidString).applied",
+                      appliedName != ".",
+                      appliedName != "..",
+                      !appliedName.contains("/"),
+                      !appliedName.contains("\\"),
+                      let applied = try SecurePatchFileSystem.readFile(
+                        relativePath: appliedName,
+                        root: candidate.directory,
+                        allowMissing: false
+                      ),
+                      WQPatchCodec.digest(applied.data) == legacyRecord.replacementDigest else {
+                    throw WQPatchError.legacyMigrationUnsafe
+                }
+            }
+            preparedRecords.append((rule, originalData, originalMode))
+        }
+        guard seenRuleIDs == Set(project.rules.map(\.id)) else {
+            throw WQPatchError.legacyMigrationUnsafe
+        }
+
+        var directoryPlan: [DirectoryPlanEntry] = []
+        for target in requiredDirectories {
+            guard let root = roots[target.bundleID],
+                  let identity = try SecurePatchFileSystem.directoryIdentity(
+                    relativePath: target.relativePath,
+                    root: root
+                  ) else {
+                throw WQPatchError.legacyMigrationUnsafe
+            }
+            directoryPlan.append(DirectoryPlanEntry(
+                bundleID: target.bundleID,
+                relativePath: target.relativePath,
+                preexistingIdentity: identity
+            ))
+        }
+
+        try fileManager.createDirectory(at: backupRoot, withIntermediateDirectories: true)
+        try SecurePatchFileSystem.validateDirectory(backupRoot)
+        return try SecurePatchFileSystem.withTransactionLock(at: backupRoot) {
+            if fileManager.fileExists(atPath: destinationTransaction.path) { return false }
+            // Decisive revalidation under the lock: the legacy journal,
+            // backups, superseding transactions, directory identities, and
+            // the real current state of every destination are all re-read
+            // here, so a change between the pre-lock filter and adoption
+            // (including applied -> restored) rejects instead of signing
+            // stale unauthenticated data. Nothing has been created yet, so
+            // rejection leaves no partial journal or staging behind.
+            let rescannedJournals = try scanLegacyJournals()
+            guard let currentCandidate = rescannedJournals.first(where: {
+                $0.journal.transactionID == candidate.journal.transactionID
+            }), currentCandidate.directory == candidate.directory,
+               currentCandidate.journal == candidate.journal else {
+                throw WQPatchError.legacyMigrationUnsafe
+            }
+            try validateNotSuperseded(candidate, among: rescannedJournals)
+            for (legacyRecord, prepared) in zip(candidate.journal.records, preparedRecords) {
+                guard prepared.rule.id == legacyRecord.ruleID,
+                      let root = roots[legacyRecord.bundleID] else {
+                    throw WQPatchError.legacyMigrationUnsafe
+                }
+                if legacyRecord.originalExisted {
+                    guard let backupName = legacyRecord.backupFilename,
+                          let expectedDigest = legacyRecord.originalDigest,
+                          let snapshot = try SecurePatchFileSystem.readFile(
+                            relativePath: backupName,
+                            root: candidate.directory,
+                            allowMissing: false
+                          ),
+                          WQPatchCodec.digest(snapshot.data) == expectedDigest,
+                          snapshot.data == prepared.originalData else {
+                        throw WQPatchError.legacyMigrationUnsafe
+                    }
+                }
+                if let appliedName = legacyRecord.appliedFilename {
+                    guard let applied = try SecurePatchFileSystem.readFile(
+                        relativePath: appliedName,
+                        root: candidate.directory,
+                        allowMissing: false
+                    ), WQPatchCodec.digest(applied.data) == legacyRecord.replacementDigest else {
+                        throw WQPatchError.legacyMigrationUnsafe
+                    }
+                }
+                // Real destination state must match the journaled status:
+                // replacement (applied, or prepared interrupted after some
+                // writes), the recorded original, or absence only for a
+                // patch-created file. Anything else is ambiguous or foreign
+                // and rejects adoption. Legacy journals carry no modes, so
+                // this is a digest-level check; Restore revalidates fully.
+                let current = try SecurePatchFileSystem.readFile(
+                    relativePath: legacyRecord.relativePath,
+                    root: root,
+                    allowMissing: true
+                )
+                let currentDigest = current.map { WQPatchCodec.digest($0.data) }
+                let isReplacement = currentDigest == legacyRecord.replacementDigest
+                let isOriginal = legacyRecord.originalExisted
+                    && currentDigest != nil
+                    && currentDigest == legacyRecord.originalDigest
+                let isAbsentCreatedFile = !legacyRecord.originalExisted && current == nil
+                guard candidate.journal.status == .applied || candidate.journal.status == .prepared,
+                      isReplacement || isOriginal || isAbsentCreatedFile else {
+                    throw WQPatchError.legacyMigrationUnsafe
+                }
+            }
+            directoryPlan = try requiredDirectories.map { target in
+                guard let root = roots[target.bundleID],
+                      let identity = try SecurePatchFileSystem.directoryIdentity(
+                        relativePath: target.relativePath,
+                        root: root
+                      ) else {
+                    throw WQPatchError.legacyMigrationUnsafe
+                }
+                return DirectoryPlanEntry(
+                    bundleID: target.bundleID,
+                    relativePath: target.relativePath,
+                    preexistingIdentity: identity
+                )
+            }
+            if let expectedLegacyPreviewToken {
+                let consent: LegacyRestorePreviewReceipt = try decodePreviewToken(
+                    expectedLegacyPreviewToken,
+                    kind: "legacy-adoption",
+                    backupRoot: backupRoot
+                )
+                guard let currentLegacyState = try readLegacy3105RestoreState(
+                    project: project,
+                    roots: roots,
+                    legacyBackupRoots: [legacyRoot],
+                    allowChangedTargets: consent.allowChangedTargets,
+                    fileManager: fileManager
+                ), currentLegacyState.canAdopt,
+                   currentLegacyState.receipt == consent else {
+                    throw WQPatchError.stalePreview
+                }
+            }
+            for otherRoot in [backupRoot] + otherBackupRoots {
+                let history: [[String: Any]]
+                if otherRoot.standardizedFileURL == backupRoot.standardizedFileURL {
+                    history = try backupInventoryUnlocked(
+                        projectID: project.id,
+                        projectName: project.name,
+                        packagePath: "",
+                        backupRoots: [otherRoot],
+                        fileManager: fileManager
+                    )
+                } else {
+                    history = try SecurePatchFileSystem.withReadTransactionLock(at: otherRoot) {
+                        try backupInventoryUnlocked(
+                            projectID: project.id,
+                            projectName: project.name,
+                            packagePath: "",
+                            backupRoots: [otherRoot],
+                            fileManager: fileManager
+                        )
+                    }
+                }
+                guard !modernHistorySupersedesLegacy(
+                    history,
+                    transactionID: candidate.journal.transactionID,
+                    createdAt: candidate.journal.createdAt
+                ) else {
+                    throw WQPatchError.stalePreview
+                }
+            }
+            let destinationProjectDirectory = destinationTransaction.deletingLastPathComponent()
+            try fileManager.createDirectory(
+                at: destinationProjectDirectory,
+                withIntermediateDirectories: true
+            )
+            try SecurePatchFileSystem.validateDirectory(destinationProjectDirectory)
+            if try recoverLegacyMigrationStaging(
+                project: project,
+                candidate: candidate.journal,
+                preparedRecords: preparedRecords,
+                roots: roots,
+                projectDirectory: destinationProjectDirectory,
+                destinationTransaction: destinationTransaction,
+                fileManager: fileManager
+            ) {
+                return true
+            }
+            let staging = destinationProjectDirectory.appendingPathComponent(
+                "\(legacyMigrationStagingPrefix)\(UUID().uuidString)",
+                isDirectory: true
+            )
+            try fileManager.createDirectory(at: staging, withIntermediateDirectories: false)
+            var records: [Record] = []
+                for (index, prepared) in preparedRecords.enumerated() {
+                    guard let containerRoot = roots[prepared.rule.bundleID] else {
+                        throw WQPatchError.legacyMigrationUnsafe
+                    }
+                    var originalName: String?
+                    if let originalData = prepared.originalData {
+                        let name = "original-\(index).bin"
+                        try writeSupportFile(originalData, name: name, directory: staging, mode: 0o600)
+                        guard try readSupportFile(name: name, directory: staging) == originalData else {
+                            throw WQPatchError.legacyMigrationUnsafe
+                        }
+                        originalName = name
+                    }
+                    let current = try SecurePatchFileSystem.readFile(
+                        relativePath: prepared.rule.relativePath,
+                        root: containerRoot,
+                        allowMissing: true
+                    )
+                    records.append(Record(
+                        ruleID: prepared.rule.id,
+                        bundleID: prepared.rule.bundleID,
+                        relativePath: prepared.rule.relativePath,
+                        originalExisted: prepared.originalData != nil,
+                        originalBackup: originalName,
+                        originalDigest: prepared.originalData.map(WQPatchCodec.digest),
+                        originalMode: prepared.originalMode,
+                        replacementMode: current?.mode ?? prepared.originalMode ?? 0o600,
+                        replacementDigest: WQPatchCodec.digest(prepared.rule.replacementData),
+                        recoveryFile: nil,
+                        recoveryMode: nil,
+                        recoveryDigest: nil,
+                        recoveryExisted: nil
+                    ))
+                }
+
+                let bundleIDs = project.allBundleIdentifiers
+                guard let primaryBundleID = bundleIDs.first,
+                      let primaryRoot = roots[primaryBundleID] else {
+                    throw WQPatchError.legacyMigrationUnsafe
+                }
+                var containerFingerprints: [String: Data] = [:]
+                for (bundleID, root) in roots {
+                    containerFingerprints[bundleID] = try SecurePatchFileSystem.fingerprint(root)
+                }
+                var journal = Journal(
+                    schemaVersion: schemaVersion,
+                    transactionID: candidate.journal.transactionID,
+                    projectID: project.id,
+                    sourceRuleID: nil,
+                    bundleID: primaryBundleID,
+                    containerFingerprint: try SecurePatchFileSystem.fingerprint(primaryRoot),
+                    createdAt: candidate.journal.createdAt,
+                    status: candidate.journal.status == .applied ? .applied : .prepared,
+                    records: records,
+                    createdDirectories: [],
+                    recoveryDirectoryName: nil,
+                    restoreAttempts: nil,
+                    bundleIdentifiers: bundleIDs,
+                    containerFingerprints: containerFingerprints,
+                    createdDirectoryTargets: [],
+                    declaredDirectoryTargets: project.directories.map {
+                        TargetPath(bundleID: $0.bundleID, relativePath: $0.relativePath)
+                    }.sorted(by: targetPathSort),
+                    directoryPlan: directoryPlan,
+                    createdDirectoryIdentities: [],
+                    integrityTag: nil,
+                    legacySource: true,
+                    pendingDirectoryTarget: nil
+                )
+                try writeJournal(&journal, to: staging.appendingPathComponent(journalName))
+#if WQPATCH_TESTING
+                testAfterLegacyMigrationJournalWrite?()
+#endif
+                try SecurePatchFileSystem.renameDirectoryExclusively(
+                    from: staging,
+                    to: destinationTransaction
+                )
+                return true
+        }
+    }
+
+    private static func recoverLegacyMigrationStaging(
+            project: WQPatchProject,
+            candidate: Legacy3105Journal,
+            preparedRecords: [(rule: WQPatchRule, originalData: Data?, originalMode: UInt16?)],
+            roots: [String: URL],
+            projectDirectory: URL,
+            destinationTransaction: URL,
+            fileManager: FileManager
+        ) throws -> Bool {
+            let entries = try fileManager.contentsOfDirectory(
+                at: projectDirectory,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: []
+            )
+            for staging in entries {
+                let name = staging.lastPathComponent
+                guard name.hasPrefix(legacyMigrationStagingPrefix),
+                      UUID(uuidString: String(name.dropFirst(legacyMigrationStagingPrefix.count))) != nil else {
+                    continue
+                }
+                let values = try staging.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                guard values.isDirectory == true, values.isSymbolicLink != true else {
+                    throw WQPatchError.recoveryRequired
+                }
+                try SecurePatchFileSystem.validateDirectory(staging)
+
+                let journalURL = staging.appendingPathComponent(journalName)
+                guard fileManager.fileExists(atPath: journalURL.path) else {
+                    throw WQPatchError.recoveryRequired
+                }
+                let journalValues = try journalURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard journalValues.isRegularFile == true, journalValues.isSymbolicLink != true else {
+                    throw WQPatchError.recoveryRequired
+                }
+
+                let journal: Journal
+                do {
+                    journal = try readJournal(journalURL)
+                } catch let error as WQPatchError {
+                    switch error {
+                    case .journalCorrupt, .journalTooLarge, .journalStructureInvalid, .recoveryRequired:
+                        throw WQPatchError.recoveryRequired
+                    default:
+                        throw error
+                    }
+                }
+                let expectedStatus: Status = candidate.status == .applied ? .applied : .prepared
+                guard journal.schemaVersion == schemaVersion,
+                      journal.projectID == project.id,
+                      journal.transactionID == candidate.transactionID,
+                      journal.createdAt == candidate.createdAt,
+                      journal.status == expectedStatus,
+                      journal.legacySource == true,
+                      journal.sourceRuleID == nil,
+                      journal.recoveryDirectoryName == nil,
+                      journal.records.count == preparedRecords.count,
+                      Set(journal.records.map(\.ruleID)).count == journal.records.count,
+                      try journalBundleIdentifiers(journal) == project.allBundleIdentifiers else {
+                    throw WQPatchError.recoveryRequired
+                }
+                let recordsByID = Dictionary(uniqueKeysWithValues: journal.records.map { ($0.ruleID, $0) })
+                guard recordsByID.count == journal.records.count else {
+                    throw WQPatchError.recoveryRequired
+                }
+                var expectedContents: Set<String> = [journalName]
+                var recordsMatch = true
+                for (index, prepared) in preparedRecords.enumerated() {
+                    guard let record = recordsByID[prepared.rule.id],
+                          (record.bundleID ?? journal.bundleID) == prepared.rule.bundleID,
+                          record.relativePath == prepared.rule.relativePath,
+                          record.originalExisted == (prepared.originalData != nil),
+                          record.originalDigest == prepared.originalData.map(WQPatchCodec.digest),
+                          record.originalMode == prepared.originalMode,
+                          record.replacementDigest == WQPatchCodec.digest(prepared.rule.replacementData),
+                          record.recoveryFile == nil,
+                          record.recoveryDigest == nil,
+                          record.recoveryExisted == nil else {
+                        recordsMatch = false
+                        break
+                    }
+                    if let backupName = record.originalBackup {
+                        guard backupName == "original-\(index).bin",
+                              prepared.originalData != nil else {
+                            recordsMatch = false
+                            break
+                        }
+                        expectedContents.insert(backupName)
+                    } else if prepared.originalData != nil {
+                        recordsMatch = false
+                        break
+                    }
+                }
+                guard recordsMatch else { throw WQPatchError.recoveryRequired }
+
+                let stagingContents = try fileManager.contentsOfDirectory(
+                    at: staging,
+                    includingPropertiesForKeys: nil,
+                    options: []
+                )
+                guard Set(stagingContents.map(\.lastPathComponent)) == expectedContents else {
+                    throw WQPatchError.recoveryRequired
+                }
+                let bundleIDs = try journalBundleIdentifiers(journal)
+                try validateJournalContents(journal, bundleIDs: bundleIDs)
+                let journalRoots = try rootsForJournal(
+                    journal,
+                    suppliedRoots: roots,
+                    restoreDiagnostics: true
+                )
+                let receipt = try currentRestorePreviewReceipt(
+                    projectID: project.id,
+                    journal: journal,
+                    journalFileURL: journalURL,
+                    transactionDirectory: staging,
+                    roots: journalRoots,
+                    allowChangedTargets: false
+                )
+                guard receipt.targets.allSatisfy({
+                    $0.classification == "patched" || $0.classification == "already_restored"
+                }), !fileManager.fileExists(atPath: destinationTransaction.path) else {
+                    throw WQPatchError.recoveryRequired
+                }
+                try SecurePatchFileSystem.renameDirectoryExclusively(
+                    from: staging,
+                    to: destinationTransaction
+                )
+                return true
+            }
+            return false
+    }
+
     static func inspectInstallation(
         project: WQPatchProject,
         containerRoot: URL,
@@ -2450,7 +4043,7 @@ enum WQPatchTransaction {
         for backupRoot in backupRoots where fileManager.fileExists(atPath: backupRoot.path) {
             let candidate: Journal?
             do {
-                candidate = try SecurePatchFileSystem.withTransactionLock(at: backupRoot) {
+                candidate = try SecurePatchFileSystem.withReadTransactionLock(at: backupRoot) {
                     try activeJournal(projectID: project.id, backupRoot: backupRoot, fileManager: fileManager)
                 }
             } catch {
@@ -2715,6 +4308,772 @@ enum WQPatchTransaction {
         )
     }
 
+    private static func restoreTargetSnapshot(
+        _ current: SecurePatchFileSystem.FileSnapshot?,
+        record: Record,
+        journal: Journal,
+        classification: String? = nil
+    ) -> RestorePreviewTargetSnapshot {
+        let targetClassification: String
+        if let classification {
+            targetClassification = classification
+        } else if let current {
+            let digest = WQPatchCodec.digest(current.data)
+            let isReplacement = digest == record.replacementDigest
+                && current.mode == record.replacementMode
+            let isOriginal = record.originalExisted
+                && record.originalDigest == digest
+                && record.originalMode == current.mode
+            if isReplacement {
+                targetClassification = "patched"
+            } else if isOriginal {
+                targetClassification = "already_restored"
+            } else if journal.status == .prepared || journal.status == .applying {
+                targetClassification = "conflict"
+            } else if !record.originalExisted {
+                targetClassification = "conflict"
+            } else {
+                targetClassification = "modified"
+            }
+        } else if record.originalExisted {
+            targetClassification = "missing"
+        } else {
+            targetClassification = "already_restored"
+        }
+        return RestorePreviewTargetSnapshot(
+            bundleID: record.bundleID ?? journal.bundleID,
+            relativePath: record.relativePath,
+            classification: targetClassification,
+            existed: current != nil,
+            digest: current.map { WQPatchCodec.digest($0.data) },
+            mode: current?.mode,
+            identity: current?.identity
+        )
+    }
+
+    private static func currentRestorePreviewReceipt(
+        projectID: UUID,
+        journal: Journal,
+        journalFileURL: URL,
+        transactionDirectory: URL,
+        roots: [String: URL],
+        allowChangedTargets: Bool
+    ) throws -> RestorePreviewReceipt {
+        guard journal.projectID == projectID else { throw WQPatchError.stalePreview }
+        if journal.status == .applied || journal.status == .restoring {
+            try verifyDirectoryPlan(journal, roots: roots, allowRemovedOwned: true)
+        }
+        let journalSnapshot = try SecurePatchFileSystem.readSupportFile(
+            name: journalFileURL.lastPathComponent,
+            directory: transactionDirectory
+        )
+        let backups = try journal.records.compactMap { record -> RestorePreviewBackupSnapshot? in
+            guard record.originalExisted else { return nil }
+            guard let name = record.originalBackup, let expectedDigest = record.originalDigest else {
+                throw WQPatchError.restoreFailed
+            }
+            let backup = try SecurePatchFileSystem.readSupportFile(
+                name: name,
+                directory: transactionDirectory
+            )
+            let digest = WQPatchCodec.digest(backup.data)
+            guard digest == expectedDigest else { throw WQPatchError.restoreFailed }
+            return RestorePreviewBackupSnapshot(name: name, digest: digest, identity: backup.identity)
+        }.sorted { $0.name < $1.name }
+        let targets = try journal.records.map { record -> RestorePreviewTargetSnapshot in
+            guard let root = roots[record.bundleID ?? journal.bundleID] else {
+                throw WQPatchError.recoveryRequired
+            }
+            let current = try SecurePatchFileSystem.readFile(
+                relativePath: record.relativePath,
+                root: root,
+                allowMissing: true
+            )
+            return restoreTargetSnapshot(current, record: record, journal: journal)
+        }.sorted { $0.key < $1.key }
+        return RestorePreviewReceipt(
+            projectID: projectID,
+            transactionID: journal.transactionID,
+            transactionDirectoryIdentity: try SecurePatchFileSystem.directoryIdentity(at: transactionDirectory),
+            journalDigest: WQPatchCodec.digest(journalSnapshot.data),
+            journalIdentity: journalSnapshot.identity,
+            backups: backups,
+            targets: targets,
+            roots: try rootSnapshots(roots),
+            allowChangedTargets: allowChangedTargets
+        )
+    }
+
+    private static func makeRestorePreviewToken(_ receipt: RestorePreviewReceipt) throws -> String {
+        try makePreviewToken(kind: "restore", receipt: receipt)
+    }
+
+    private static func decodeRestorePreviewToken(
+        _ token: String,
+        projectID: UUID,
+        transactionID: UUID,
+        allowChangedTargets: Bool,
+        expectedBundleIDs: [String],
+        backupRoot: URL
+    ) throws -> RestorePreviewReceipt {
+        // Single use via consumed nonce; forgery or any alteration of the
+        // envelope (including flipping allowChangedTargets inside the
+        // receipt) fails the HMAC tag. All of these yield stalePreview.
+        let receipt: RestorePreviewReceipt = try decodePreviewToken(
+            token,
+            kind: "restore",
+            backupRoot: backupRoot
+        )
+        guard receipt.projectID == projectID,
+              receipt.transactionID == transactionID,
+              receipt.allowChangedTargets == allowChangedTargets,
+              Set(receipt.targets.map(\.key)).count == receipt.targets.count,
+              Set(receipt.backups.map(\.name)).count == receipt.backups.count else {
+            throw WQPatchError.stalePreview
+        }
+        try validateRootSnapshots(receipt.roots, expectedBundleIDs: expectedBundleIDs)
+        return receipt
+    }
+
+    private static func readLegacy3105RestoreState(
+        project: WQPatchProject,
+        roots: [String: URL],
+        legacyBackupRoots: [URL],
+        allowChangedTargets: Bool,
+        fileManager: FileManager
+    ) throws -> LegacyRestoreReadState? {
+        let requiredDirectories = try requiredDirectories(for: project)
+        let requiredDirectoryKeys = Set(requiredDirectories.map {
+            "\($0.bundleID)\0\($0.relativePath)"
+        })
+        let legacyFingerprint: (URL) -> Data = { root in
+            WQPatchCodec.digest(Data(PatchPathValidator.canonicalFileURL(root).path.utf8))
+        }
+        var result: LegacyRestoreReadState?
+
+        for suppliedLegacyRoot in legacyBackupRoots {
+            let legacyRoot = suppliedLegacyRoot.standardizedFileURL
+            var rootInfo = stat()
+            guard legacyRoot.path.withCString({ lstat($0, &rootInfo) }) == 0 else {
+                if errno == ENOENT { continue }
+                throw WQPatchError.legacyMigrationUnsafe
+            }
+            guard rootInfo.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else {
+                throw WQPatchError.legacyMigrationUnsafe
+            }
+            try SecurePatchFileSystem.validateDirectory(legacyRoot)
+
+            let projectDirectory = legacyRoot.appendingPathComponent(
+                project.id.uuidString,
+                isDirectory: true
+            )
+            var projectInfo = stat()
+            guard projectDirectory.path.withCString({ lstat($0, &projectInfo) }) == 0 else {
+                if errno == ENOENT { continue }
+                throw WQPatchError.legacyMigrationUnsafe
+            }
+            guard projectInfo.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else {
+                throw WQPatchError.legacyMigrationUnsafe
+            }
+            try SecurePatchFileSystem.validateDirectory(projectDirectory)
+
+            var journals: [(
+                directory: URL,
+                journal: Legacy3105Journal,
+                snapshot: SecurePatchFileSystem.FileSnapshot
+            )] = []
+            let transactionDirectories = try fileManager.contentsOfDirectory(
+                at: projectDirectory,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            )
+            for directory in transactionDirectories {
+                guard UUID(uuidString: directory.lastPathComponent) != nil else { continue }
+                let values = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                guard values.isDirectory == true, values.isSymbolicLink != true else {
+                    throw WQPatchError.legacyMigrationUnsafe
+                }
+                try SecurePatchFileSystem.validateDirectory(directory)
+                guard let snapshot = try SecurePatchFileSystem.readFile(
+                    relativePath: "journal.plist",
+                    root: directory,
+                    allowMissing: true
+                ) else {
+                    continue
+                }
+                let journal: Legacy3105Journal
+                do {
+                    journal = try PropertyListDecoder().decode(
+                        Legacy3105Journal.self,
+                        from: snapshot.data
+                    )
+                } catch {
+                    throw WQPatchError.legacyMigrationUnsafe
+                }
+                guard journal.schemaVersion == 2,
+                      journal.transactionID == UUID(uuidString: directory.lastPathComponent),
+                      journal.projectID == project.id else {
+                    throw WQPatchError.legacyMigrationUnsafe
+                }
+                journals.append((directory, journal, snapshot))
+            }
+
+            var candidate: (
+                directory: URL,
+                journal: Legacy3105Journal,
+                snapshot: SecurePatchFileSystem.FileSnapshot
+            )?
+            for entry in journals where entry.journal.status == .applied
+                || entry.journal.status == .prepared {
+                guard candidate == nil else { throw WQPatchError.legacyMigrationUnsafe }
+                candidate = entry
+            }
+            guard let candidate else { continue }
+            for other in journals where other.journal.transactionID != candidate.journal.transactionID {
+                if other.journal.createdAt > candidate.journal.createdAt {
+                    throw WQPatchError.legacyMigrationUnsafe
+                }
+                if other.journal.createdAt == candidate.journal.createdAt,
+                   other.journal.status == .restored || other.journal.status == .rolledBack {
+                    throw WQPatchError.legacyMigrationUnsafe
+                }
+            }
+            guard !project.rules.isEmpty else { throw WQPatchError.legacyMigrationUnsafe }
+
+            let rulesByID = Dictionary(uniqueKeysWithValues: project.rules.map { ($0.id, $0) })
+            guard rulesByID.count == project.rules.count,
+                  candidate.journal.records.count == project.rules.count else {
+                throw WQPatchError.legacyMigrationUnsafe
+            }
+            var declaredDirectoryKeys = Set<String>()
+            for directory in candidate.journal.createdDirectories ?? [] {
+                guard try WQPatchCodec.canonicalBundle(directory.bundleID) == directory.bundleID,
+                      try WQPatchCodec.canonicalRelative(directory.relativePath) == directory.relativePath,
+                      let root = roots[directory.bundleID],
+                      legacyFingerprint(root) == directory.containerFingerprint else {
+                    throw WQPatchError.legacyMigrationUnsafe
+                }
+                let key = "\(directory.bundleID)\0\(directory.relativePath)"
+                guard requiredDirectoryKeys.contains(key),
+                      declaredDirectoryKeys.insert(key).inserted else {
+                    throw WQPatchError.legacyMigrationUnsafe
+                }
+            }
+
+            var backups: [RestorePreviewBackupSnapshot] = []
+            var targetSnapshots: [RestorePreviewTargetSnapshot] = []
+            var canAdopt = candidate.journal.status == .applied
+                || candidate.journal.status == .prepared
+            var seenRuleIDs = Set<UUID>()
+            for record in candidate.journal.records {
+                guard seenRuleIDs.insert(record.ruleID).inserted,
+                      let rule = rulesByID[record.ruleID],
+                      rule.bundleID == record.bundleID,
+                      try WQPatchCodec.canonicalBundle(record.bundleID) == record.bundleID,
+                      try WQPatchCodec.canonicalRelative(record.relativePath) == record.relativePath,
+                      rule.relativePath == record.relativePath,
+                      WQPatchCodec.digest(rule.replacementData) == record.replacementDigest,
+                      let root = roots[record.bundleID],
+                      legacyFingerprint(root) == record.containerFingerprint else {
+                    throw WQPatchError.legacyMigrationUnsafe
+                }
+
+                if record.originalExisted {
+                    guard let backupName = record.backupFilename,
+                          backupName == "\(record.ruleID.uuidString).original",
+                          !backupName.contains("/"),
+                          !backupName.contains("\\"),
+                          let backup = try SecurePatchFileSystem.readFile(
+                            relativePath: backupName,
+                            root: candidate.directory,
+                            allowMissing: false
+                          ),
+                          let expectedDigest = record.originalDigest,
+                          WQPatchCodec.digest(backup.data) == expectedDigest else {
+                        throw WQPatchError.legacyMigrationUnsafe
+                    }
+                    backups.append(RestorePreviewBackupSnapshot(
+                        name: backupName,
+                        digest: expectedDigest,
+                        identity: backup.identity
+                    ))
+                } else if record.backupFilename != nil || record.originalDigest != nil {
+                    throw WQPatchError.legacyMigrationUnsafe
+                }
+
+                if let appliedName = record.appliedFilename {
+                    guard appliedName == "\(record.ruleID.uuidString).applied",
+                          let applied = try SecurePatchFileSystem.readFile(
+                            relativePath: appliedName,
+                            root: candidate.directory,
+                            allowMissing: false
+                          ),
+                          WQPatchCodec.digest(applied.data) == record.replacementDigest else {
+                        throw WQPatchError.legacyMigrationUnsafe
+                    }
+                    backups.append(RestorePreviewBackupSnapshot(
+                        name: appliedName,
+                        digest: record.replacementDigest,
+                        identity: applied.identity
+                    ))
+                }
+
+                let current = try SecurePatchFileSystem.readFile(
+                    relativePath: record.relativePath,
+                    root: root,
+                    allowMissing: true
+                )
+                let currentDigest = current.map { WQPatchCodec.digest($0.data) }
+                let isReplacement = currentDigest == record.replacementDigest
+                let isOriginal = record.originalExisted
+                    && currentDigest != nil
+                    && currentDigest == record.originalDigest
+                let isAbsentCreatedFile = !record.originalExisted && current == nil
+                let classification: String
+                if isReplacement {
+                    classification = "patched"
+                } else if isOriginal || isAbsentCreatedFile {
+                    classification = "already_restored"
+                } else if current == nil {
+                    classification = "missing"
+                    canAdopt = false
+                } else if record.originalExisted {
+                    classification = "modified"
+                    canAdopt = false
+                } else {
+                    classification = "conflict"
+                    canAdopt = false
+                }
+                if !(isReplacement || isOriginal || isAbsentCreatedFile) {
+                    canAdopt = false
+                }
+                targetSnapshots.append(RestorePreviewTargetSnapshot(
+                    bundleID: record.bundleID,
+                    relativePath: record.relativePath,
+                    classification: classification,
+                    existed: current != nil,
+                    digest: current.map { WQPatchCodec.digest($0.data) },
+                    mode: current?.mode,
+                    identity: current?.identity
+                ))
+            }
+            guard seenRuleIDs == Set(project.rules.map(\.id)) else {
+                throw WQPatchError.legacyMigrationUnsafe
+            }
+
+            let directorySnapshots = try requiredDirectories.map { target -> LegacyRestoreDirectorySnapshot in
+                guard let root = roots[target.bundleID],
+                      let identity = try SecurePatchFileSystem.directoryIdentity(
+                        relativePath: target.relativePath,
+                        root: root
+                      ) else {
+                    throw WQPatchError.legacyMigrationUnsafe
+                }
+                return LegacyRestoreDirectorySnapshot(
+                    bundleID: target.bundleID,
+                    relativePath: target.relativePath,
+                    identity: identity
+                )
+            }
+            let receipt = LegacyRestorePreviewReceipt(
+                projectID: project.id,
+                projectDigest: applyProjectDefinitionDigest(project),
+                transactionID: candidate.journal.transactionID,
+                legacyRootIdentity: try SecurePatchFileSystem.directoryIdentity(at: legacyRoot),
+                legacyProjectDirectoryIdentity: try SecurePatchFileSystem.directoryIdentity(at: projectDirectory),
+                transactionDirectoryIdentity: try SecurePatchFileSystem.directoryIdentity(at: candidate.directory),
+                journals: journals.map {
+                    LegacyRestoreJournalSnapshot(
+                        transactionID: $0.journal.transactionID,
+                        status: $0.journal.status,
+                        digest: WQPatchCodec.digest($0.snapshot.data),
+                        identity: $0.snapshot.identity
+                    )
+                }.sorted { $0.transactionID.uuidString < $1.transactionID.uuidString },
+                backups: backups.sorted { $0.name < $1.name },
+                targets: targetSnapshots.sorted { $0.key < $1.key },
+                directories: directorySnapshots.sorted {
+                    "\($0.bundleID)\0\($0.relativePath)" < "\($1.bundleID)\0\($1.relativePath)"
+                },
+                roots: try rootSnapshots(roots),
+                allowChangedTargets: allowChangedTargets
+            )
+            let state = LegacyRestoreReadState(
+                receipt: receipt,
+                journal: candidate.journal,
+                canAdopt: canAdopt
+            )
+            guard result == nil else { throw WQPatchError.legacyMigrationUnsafe }
+            result = state
+        }
+        return result
+    }
+
+    private static func legacy3105RestorePreview(
+        project: WQPatchProject,
+        roots: [String: URL],
+        legacyBackupRoots: [URL],
+        allowChangedTargets: Bool,
+        installation: [String: Any],
+        fileManager: FileManager
+    ) throws -> [String: Any]? {
+        guard !legacyBackupRoots.isEmpty else { return nil }
+        let first = try readLegacy3105RestoreState(
+            project: project,
+            roots: roots,
+            legacyBackupRoots: legacyBackupRoots,
+            allowChangedTargets: allowChangedTargets,
+            fileManager: fileManager
+        )
+        guard let first else { return nil }
+#if WQPATCH_TESTING
+        testAfterLegacyPreviewFirstRead?()
+#endif
+        let second = try readLegacy3105RestoreState(
+            project: project,
+            roots: roots,
+            legacyBackupRoots: legacyBackupRoots,
+            allowChangedTargets: allowChangedTargets,
+            fileManager: fileManager
+        )
+        guard let second, first.receipt == second.receipt else {
+            throw WQPatchError.stalePreview
+        }
+
+        let rulesByKey = Dictionary(uniqueKeysWithValues: project.rules.map {
+            ("\($0.bundleID)\0\($0.relativePath)", $0)
+        })
+        let targets = try second.receipt.targets.map { snapshot -> [String: Any] in
+            guard let rule = rulesByKey[snapshot.key] else { throw WQPatchError.legacyMigrationUnsafe }
+            var target: [String: Any] = [
+                "bundleID": snapshot.bundleID,
+                "relativePath": snapshot.relativePath,
+                "filename": rule.replacementFilename,
+                "kind": "file",
+                "classification": snapshot.classification,
+                "previewFingerprint": snapshot.fingerprint
+            ]
+            if snapshot.classification == "modified" {
+                target["reason"] = "The destination differs from both the patch and its recorded original."
+            } else if snapshot.classification == "missing" {
+                target["reason"] = "The original is available in the verified legacy backup."
+            } else if snapshot.classification == "conflict" {
+                target["reason"] = "The destination does not match a state safe for legacy adoption."
+            }
+            return target
+        }
+        let changed = second.receipt.targets.contains {
+            $0.classification == "modified" || $0.classification == "missing"
+        }
+        var report = installation
+        report["state"] = "legacy_requires_adoption"
+        report["canRestore"] = false
+        report["canAdoptLegacy"] = second.canAdopt
+        report["requiresLegacyAdoption"] = true
+        report["requiresChangedConfirmation"] = changed
+        report["restoreScope"] = "legacy"
+        report["legacyTransactionID"] = second.receipt.transactionID.uuidString
+        report["legacyStatus"] = second.journal.status.rawValue
+        report["legacyCreatedAt"] = second.journal.createdAt
+        report["restoreDetail"] = second.canAdopt
+            ? "This 3105 transaction must be adopted first. Adoption does not restore files; a new Restore preview and separate confirmation will follow."
+            : "The legacy transaction or current targets do not match a state safe for adoption. No files were changed."
+        report["targets"] = targets
+        if second.canAdopt {
+            report["legacyAdoptionToken"] = try makePreviewToken(
+                kind: "legacy-adoption",
+                receipt: second.receipt
+            )
+        }
+        return report
+    }
+
+    private static func modernHistorySupersedesLegacy(
+        _ history: [[String: Any]],
+        transactionID: UUID,
+        createdAt: Date
+    ) -> Bool {
+        history.contains { item in
+            guard item["integrity"] as? String == "valid",
+                  item["sourceRuleID"] == nil else {
+                return false
+            }
+            let sameTransaction = item["transactionID"] as? String == transactionID.uuidString
+            let modernCreatedAt = item["createdAt"] as? Date ?? .distantPast
+            return sameTransaction || modernCreatedAt >= createdAt
+        }
+    }
+
+    static func restorePreview(
+        project: WQPatchProject,
+        containerRoots: [String: URL],
+        backupRoots: [URL],
+        legacyBackupRoots: [URL] = [],
+        allowChangedTargets: Bool = false,
+        fileManager: FileManager = .default
+    ) throws -> [String: Any] {
+        try WQPatchCodec.validate(project)
+        let installation = try inspectInstallation(
+            project: project,
+            containerRoots: containerRoots,
+            backupRoots: backupRoots,
+            fileManager: fileManager
+        )
+        let roots = try canonicalRoots(containerRoots, for: project.allBundleIdentifiers)
+        var activeJournal: Journal?
+        var activeBackupRoot: URL?
+        for backupRoot in backupRoots where fileManager.fileExists(atPath: backupRoot.path) {
+            let candidate = try SecurePatchFileSystem.withReadTransactionLock(at: backupRoot) {
+                try self.activeJournal(
+                    projectID: project.id,
+                    backupRoot: backupRoot,
+                    fileManager: fileManager
+                )
+            }
+            if let candidate {
+                guard activeJournal == nil else { throw WQPatchError.recoveryRequired }
+                activeJournal = candidate
+                activeBackupRoot = backupRoot
+            }
+        }
+
+        guard var journal = activeJournal, let backupRoot = activeBackupRoot else {
+            let history = try backupRoots.flatMap { root in
+                try backupInventory(
+                    projectID: project.id,
+                    projectName: project.name,
+                    packagePath: "",
+                    backupRoots: [root],
+                    fileManager: fileManager
+                )
+            }
+            if let legacyReport = try legacy3105RestorePreview(
+                project: project,
+                roots: roots,
+                legacyBackupRoots: legacyBackupRoots,
+                allowChangedTargets: allowChangedTargets,
+                installation: installation,
+                fileManager: fileManager
+            ) {
+                guard let legacyTransactionID = UUID(
+                    uuidString: legacyReport["legacyTransactionID"] as? String ?? ""
+                ) else {
+                    throw WQPatchError.recoveryRequired
+                }
+                let legacyCreatedAt = legacyReport["legacyCreatedAt"] as? Date ?? .distantPast
+                if !modernHistorySupersedesLegacy(
+                    history,
+                    transactionID: legacyTransactionID,
+                    createdAt: legacyCreatedAt
+                ) {
+                    return legacyReport
+                }
+            }
+            let hasRestoredTransaction = history.contains {
+                $0["integrity"] as? String == "valid"
+                    && $0["status"] as? String == Status.restored.rawValue
+            }
+            var report = installation
+            report["state"] = hasRestoredTransaction
+                ? "restored"
+                : ((installation["state"] as? String) ?? "not_installed")
+            report["canRestore"] = false
+            report["requiresChangedConfirmation"] = false
+            report["restoreScope"] = history.contains {
+                $0["integrity"] as? String == "valid"
+                    && $0["sourceRuleID"] != nil
+                    && ["applied", "restoring"].contains($0["status"] as? String ?? "")
+            } ? "individual" : "none"
+            if report["restoreScope"] as? String == "individual" {
+                report["restoreDetail"] = "Restore the individually applied rules from Patch Files."
+            } else {
+                report["restoreDetail"] = hasRestoredTransaction
+                    ? "This patch has already been restored."
+                    : "No valid whole-patch transaction is available to restore."
+            }
+            report["targets"] = [[String: Any]]()
+            return report
+        }
+
+        let bundleIDs = try journalBundleIdentifiers(journal)
+        guard Set(bundleIDs) == Set(project.allBundleIdentifiers),
+              journal.projectID == project.id else {
+            throw WQPatchError.recoveryRequired
+        }
+        var journalRoots = try rootsForJournal(journal, suppliedRoots: roots)
+        guard journalRoots.count == roots.count else { throw WQPatchError.recoveryRequired }
+        try validateJournalContents(journal, bundleIDs: bundleIDs)
+        guard journal.records.count == project.rules.count else {
+            throw WQPatchError.recoveryRequired
+        }
+        var records = Dictionary(uniqueKeysWithValues: journal.records.map { ($0.ruleID, $0) })
+        guard project.rules.allSatisfy({ rule in
+            guard let record = records[rule.id] else { return false }
+            return (record.bundleID ?? journal.bundleID) == rule.bundleID
+                && record.relativePath == rule.relativePath
+                && record.replacementDigest == WQPatchCodec.digest(rule.replacementData)
+        }) else {
+            throw WQPatchError.recoveryRequired
+        }
+
+        let inventory = try backupInventory(
+            projectID: project.id,
+            projectName: project.name,
+            packagePath: "",
+            backupRoots: [backupRoot],
+            fileManager: fileManager
+        )
+        guard inventory.contains(where: {
+            $0["transactionID"] as? String == journal.transactionID.uuidString
+                && $0["integrity"] as? String == "valid"
+                && ["prepared", "applying", "applied", "restoring"].contains($0["status"] as? String ?? "")
+        }) else {
+            throw WQPatchError.recoveryRequired
+        }
+
+        if journal.status == .applied || journal.status == .restoring {
+            try verifyDirectoryPlan(journal, roots: journalRoots, allowRemovedOwned: true)
+        }
+
+        let previewState = try SecurePatchFileSystem.withReadTransactionLock(at: backupRoot) {
+            guard let latestJournal = try activeJournal(
+                projectID: project.id,
+                backupRoot: backupRoot,
+                fileManager: fileManager
+            ), latestJournal.transactionID == journal.transactionID,
+               latestJournal.projectID == project.id else {
+                throw WQPatchError.stalePreview
+            }
+            let latestBundleIDs = try journalBundleIdentifiers(latestJournal)
+            guard Set(latestBundleIDs) == Set(project.allBundleIdentifiers) else {
+                throw WQPatchError.recoveryRequired
+            }
+            try validateJournalContents(latestJournal, bundleIDs: latestBundleIDs)
+            guard latestJournal.records.count == project.rules.count else {
+                throw WQPatchError.recoveryRequired
+            }
+            let latestRecords = Dictionary(uniqueKeysWithValues: latestJournal.records.map { ($0.ruleID, $0) })
+            guard project.rules.allSatisfy({ rule in
+                guard let record = latestRecords[rule.id] else { return false }
+                return (record.bundleID ?? latestJournal.bundleID) == rule.bundleID
+                    && record.relativePath == rule.relativePath
+                    && record.replacementDigest == WQPatchCodec.digest(rule.replacementData)
+            }) else {
+                throw WQPatchError.recoveryRequired
+            }
+            let latestRoots = try rootsForJournal(latestJournal, suppliedRoots: roots)
+            let latestReceipt = try currentRestorePreviewReceipt(
+                projectID: project.id,
+                journal: latestJournal,
+                journalFileURL: journalURL(for: latestJournal, backupRoot: backupRoot),
+                transactionDirectory: journalURL(for: latestJournal, backupRoot: backupRoot)
+                    .deletingLastPathComponent(),
+                roots: latestRoots,
+                allowChangedTargets: allowChangedTargets
+            )
+            return (latestJournal, latestRoots, latestRecords, latestReceipt)
+        }
+        journal = previewState.0
+        journalRoots = previewState.1
+        records = previewState.2
+        let previewReceipt = previewState.3
+        var targets: [[String: Any]] = []
+        for rule in project.rules {
+            guard records[rule.id] != nil,
+                  let snapshot = previewReceipt.targets.first(where: {
+                      $0.bundleID == rule.bundleID && $0.relativePath == rule.relativePath
+                  }) else {
+                throw WQPatchError.recoveryRequired
+            }
+            var item: [String: Any] = [
+                "bundleID": rule.bundleID,
+                "relativePath": rule.relativePath,
+                "filename": rule.replacementFilename,
+                "kind": "file",
+                "classification": snapshot.classification,
+                "previewFingerprint": snapshot.fingerprint
+            ]
+            switch snapshot.classification {
+            case "conflict":
+                item["reason"] = journal.status == .prepared || journal.status == .applying
+                    ? "An interrupted Apply changed this target outside the journaled original or replacement state."
+                    : "A patch-created file changed after Apply and has no original backup to restore safely."
+            case "modified":
+                item["reason"] = "The destination differs from both the patch and its recorded original."
+            case "missing":
+                item["reason"] = "The original file can be restored from its verified backup."
+            default:
+                break
+            }
+            targets.append(item)
+        }
+        let changed = previewReceipt.targets.contains { $0.classification == "modified" }
+        let conflicted = previewReceipt.targets.contains { $0.classification == "conflict" }
+
+        let state: String
+        if journal.status == .prepared || journal.status == .applying {
+            state = "failed"
+        } else if journal.status == .restoring {
+            state = changed ? "modified" : "partially_applied"
+        } else if conflicted {
+            state = WQPatchInstallationState.recoveryRequired.rawValue
+        } else if changed {
+            state = WQPatchInstallationState.modified.rawValue
+        } else if !previewReceipt.targets.isEmpty
+            && previewReceipt.targets.allSatisfy({ $0.classification == "already_restored" }) {
+            state = "restored"
+        } else if previewReceipt.targets.contains(where: {
+            $0.classification == "already_restored" || $0.classification == "missing"
+        }) {
+            state = WQPatchInstallationState.partiallyApplied.rawValue
+        } else {
+            state = (installation["state"] as? String) ?? WQPatchInstallationState.installed.rawValue
+        }
+        let active = journal.status == .prepared || journal.status == .applying
+            || journal.status == .applied || journal.status == .restoring
+        let canRestore = active && !conflicted
+            && (journal.status != .applied || targets.contains {
+                ["patched", "modified", "missing"].contains($0["classification"] as? String ?? "")
+            })
+        var report = installation
+        report["state"] = state
+        report["canRestore"] = canRestore
+        report["requiresChangedConfirmation"] = changed
+        report["restoreScope"] = "whole"
+        let restoreDetail = conflicted
+            ? "At least one target is unsafe or cannot be inspected."
+            : (changed
+                ? "Some targets changed after Apply. Restore will replace those contents with verified originals."
+                : "The active journal and required backups are valid.")
+        report["restoreDetail"] = journal.legacySource == true
+            ? "\(restoreDetail) This transaction was adopted from 3105; legacy-created directories are preserved because their ownership cannot be proven."
+            : restoreDetail
+        report["targets"] = targets
+        if canRestore {
+            let latestReceipt = try SecurePatchFileSystem.withReadTransactionLock(at: backupRoot) {
+                guard let latestJournal = try activeJournal(
+                    projectID: project.id,
+                    backupRoot: backupRoot,
+                    fileManager: fileManager
+                ), latestJournal.transactionID == journal.transactionID else {
+                    throw WQPatchError.stalePreview
+                }
+                return try currentRestorePreviewReceipt(
+                    projectID: project.id,
+                    journal: latestJournal,
+                    journalFileURL: journalURL(for: latestJournal, backupRoot: backupRoot),
+                    transactionDirectory: journalURL(for: latestJournal, backupRoot: backupRoot)
+                        .deletingLastPathComponent(),
+                    roots: try rootsForJournal(latestJournal, suppliedRoots: roots),
+                    allowChangedTargets: allowChangedTargets
+                )
+            }
+            guard latestReceipt == previewReceipt else { throw WQPatchError.stalePreview }
+            report["previewToken"] = try makeRestorePreviewToken(previewReceipt)
+        }
+        return report
+    }
+
     static func inspectRuleOperation(
         project: WQPatchProject,
         ruleID: UUID,
@@ -2757,7 +5116,10 @@ enum WQPatchTransaction {
         transactionID: UUID?,
         detail: String
     ) {
-        let root = try SecurePatchFileSystem.canonicalRoot(containerRoot)
+        let root = try SecurePatchFileSystem.canonicalRoot(
+            containerRoot,
+            forBundleIdentifier: rule.bundleID
+        )
         var active: Journal?
         for backupRoot in backupRoots where fileManager.fileExists(atPath: backupRoot.path) {
             guard let receipt = try activeRuleReceipt(
@@ -2892,6 +5254,13 @@ enum WQPatchTransaction {
             ) {
                 try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
             }
+            if isLegacyMigrationStagingName(directory.lastPathComponent) {
+            guard values.isDirectory == true, values.isSymbolicLink != true else {
+                throw WQPatchError.recoveryRequired
+            }
+            restoreTrace("Preserving abandoned legacy migration staging \(directory.lastPathComponent)")
+            continue
+            }
             guard values.isDirectory == true,
                   values.isSymbolicLink != true,
                   UUID(uuidString: directory.lastPathComponent) != nil else {
@@ -3015,6 +5384,18 @@ enum WQPatchTransaction {
                     try SecurePatchFileSystem.validateDirectory(recoveryDirectory)
                 }
                 for record in journal.records {
+                    let recoveryExisted = record.recoveryExisted ?? (record.recoveryFile != nil)
+                    if !recoveryExisted {
+                        guard record.recoveryFile == nil,
+                              record.recoveryMode == nil,
+                              record.recoveryDigest == nil else {
+                            if restoreDiagnostics {
+                                restoreTrace("CONDITION FAIL: absent recovery snapshot has file metadata for \(record.relativePath)")
+                            }
+                            throw WQPatchError.recoveryRequired
+                        }
+                        continue
+                    }
                     guard let recoveryFile = record.recoveryFile,
                           let recoveryMode = record.recoveryMode else {
                         if restoreDiagnostics {
@@ -3028,8 +5409,10 @@ enum WQPatchTransaction {
                     ) {
                         try readSupportFile(name: recoveryFile, directory: recoveryDirectory)
                     }
-                    let recoveryDigestMatches = WQPatchCodec.digest(recoveryData) == record.replacementDigest
-                    let recoveryModeMatches = recoveryMode == record.replacementMode
+                    let expectedDigest = record.recoveryDigest ?? record.replacementDigest
+                    let recoveryDigestMatches = WQPatchCodec.digest(recoveryData) == expectedDigest
+                    let recoveryModeMatches = record.recoveryDigest != nil
+                        || recoveryMode == record.replacementMode
                     if restoreDiagnostics {
                         restoreTrace(
                             "RECOVERY FILE VALIDATION: path=\(record.relativePath) " +
@@ -3230,6 +5613,7 @@ enum WQPatchTransaction {
                     expectedCurrentDigest: current.map { WQPatchCodec.digest($0.data) },
                     expectedAbsent: current == nil,
                     expectedCurrentMode: current?.mode,
+                    expectedCurrentIdentity: current?.identity,
                     mode: originalMode
                 )
                 guard try SecurePatchFileSystem.digestFile(
@@ -3252,7 +5636,8 @@ enum WQPatchTransaction {
                     relativePath: record.relativePath,
                     root: root,
                     expectedDigest: record.replacementDigest,
-                    expectedMode: record.replacementMode
+                    expectedMode: record.replacementMode,
+                    expectedIdentity: current.identity
                 )
             }
         }
@@ -3278,39 +5663,42 @@ enum WQPatchTransaction {
                     try root(for: record, journal: journal, roots: roots)
                 }
             )
-            guard let recoveryFile = record.recoveryFile else {
-                restoreTrace("CONDITION FAIL: interrupted Restore lacks recovery file for \(recordLabel)")
-                throw WQPatchError.recoveryRequired
-            }
-            let restoredCurrent = try restoreTraceStep(
-                "read rollback snapshot \(recoveryFile)",
-                includeErrorDetails: false
-            ) {
-                try readSupportFile(name: recoveryFile, directory: recoveryDirectory)
-            }
             let current = try SecurePatchFileSystem.readFile(
                 relativePath: record.relativePath,
                 root: rootURL,
                 allowMissing: true
             )
-            if let current {
-                let currentDigest = WQPatchCodec.digest(current.data)
-                let isOriginal = record.originalDigest.map { $0 == currentDigest } == true
-                    && record.originalMode.map { $0 == current.mode } == true
-                let isReplacement = currentDigest == record.replacementDigest
-                    && current.mode == record.replacementMode
-                guard isOriginal || isReplacement else {
-                    restoreTrace(
-                        "CONDITION FAIL: rollback current target matches neither original nor replacement " +
-                            "\(recordLabel) mode=\(current.mode)"
-                    )
-                    throw WQPatchError.targetModified
+            let recoveryExisted = record.recoveryExisted ?? (record.recoveryFile != nil)
+            if recoveryExisted {
+                guard let recoveryFile = record.recoveryFile,
+                      let recoveryMode = record.recoveryMode else {
+                    restoreTrace("CONDITION FAIL: interrupted Restore lacks recovery file for \(recordLabel)")
+                    throw WQPatchError.recoveryRequired
                 }
-            }
-            try restoreTraceStep(
-                "restore replacement from rollback snapshot \(recordLabel)",
-                includeErrorDetails: false
-            ) {
+                let restoredCurrent = try restoreTraceStep(
+                    "read rollback snapshot \(recoveryFile)",
+                    includeErrorDetails: false
+                ) {
+                    try readSupportFile(name: recoveryFile, directory: recoveryDirectory)
+                }
+                let expectedDigest = record.recoveryDigest ?? record.replacementDigest
+                guard WQPatchCodec.digest(restoredCurrent) == expectedDigest else {
+                    throw WQPatchError.recoveryRequired
+                }
+                if let current {
+                    let currentDigest = WQPatchCodec.digest(current.data)
+                    let isOriginal = record.originalDigest.map { $0 == currentDigest } == true
+                        && record.originalMode.map { $0 == current.mode } == true
+                    let isReplacement = currentDigest == record.replacementDigest
+                        && current.mode == record.replacementMode
+                    guard isOriginal || isReplacement || currentDigest == expectedDigest else {
+                        restoreTrace(
+                            "CONDITION FAIL: rollback current target differs from the original, replacement, " +
+                                "and authenticated recovery snapshot \(recordLabel)"
+                        )
+                        throw WQPatchError.targetModified
+                    }
+                }
                 try SecurePatchFileSystem.atomicReplace(
                     restoredCurrent,
                     relativePath: record.relativePath,
@@ -3318,24 +5706,34 @@ enum WQPatchTransaction {
                     expectedCurrentDigest: current.map { WQPatchCodec.digest($0.data) },
                     expectedAbsent: current == nil,
                     expectedCurrentMode: current?.mode,
-                    mode: record.recoveryMode ?? 0o600
+                    expectedCurrentIdentity: current?.identity,
+                    mode: recoveryMode
                 )
-            }
-            let restoredDigest = try SecurePatchFileSystem.digestFile(relativePath: record.relativePath, root: rootURL)
-            let restored = try SecurePatchFileSystem.readFile(
-                relativePath: record.relativePath,
-                root: rootURL,
-                allowMissing: false
-            )
-            let digestMatches = restoredDigest == record.replacementDigest
-            let modeMatches = restored?.mode == record.recoveryMode
-            if !digestMatches || !modeMatches {
-                restoreTrace(
-                    "CONDITION FAIL: rollback snapshot verification failed \(recordLabel) " +
-                        "digestMatches=\(digestMatches) mode=\(String(describing: restored?.mode)) " +
-                        "expectedMode=\(String(describing: record.recoveryMode))"
+                let restored = try SecurePatchFileSystem.readFile(
+                    relativePath: record.relativePath,
+                    root: rootURL,
+                    allowMissing: false
                 )
-                throw WQPatchError.recoveryRequired
+                guard restored.map({ WQPatchCodec.digest($0.data) == expectedDigest
+                    && $0.mode == recoveryMode }) == true else {
+                    throw WQPatchError.recoveryRequired
+                }
+            } else if let current {
+                let currentDigest = WQPatchCodec.digest(current.data)
+                let isOriginal = record.originalDigest.map { $0 == currentDigest } == true
+                    && record.originalMode.map { $0 == current.mode } == true
+                let isReplacement = currentDigest == record.replacementDigest
+                    && current.mode == record.replacementMode
+                guard isOriginal || isReplacement else {
+                    throw WQPatchError.targetModified
+                }
+                try SecurePatchFileSystem.removeFile(
+                    relativePath: record.relativePath,
+                    root: rootURL,
+                    expectedDigest: currentDigest,
+                    expectedMode: current.mode,
+                    expectedIdentity: current.identity
+                )
             }
         }
     }
@@ -3355,6 +5753,8 @@ enum WQPatchTransaction {
             for index in journal.records.indices {
                 journal.records[index].recoveryFile = nil
                 journal.records[index].recoveryMode = nil
+                journal.records[index].recoveryDigest = nil
+                journal.records[index].recoveryExisted = nil
             }
             try restoreTraceStep("persist recovered applied journal", includeErrorDetails: false) {
                 try writeJournal(&journal, to: transactionDirectory.appendingPathComponent(journalName))
@@ -3385,12 +5785,14 @@ enum WQPatchTransaction {
         var resolvedPaths = Set<String>()
         for bundleID in bundleIDs {
             guard try WQPatchCodec.canonicalBundle(bundleID) == bundleID,
-                  !bundleID.hasPrefix("group."),
                   !bundleID.hasPrefix("systemgroup."),
                   let supplied = suppliedRoots[bundleID] else {
                 throw WQPatchError.invalidBundle
             }
-            let root = try SecurePatchFileSystem.canonicalRoot(supplied)
+            let root = try SecurePatchFileSystem.canonicalRoot(
+                supplied,
+                forBundleIdentifier: bundleID
+            )
             guard resolvedPaths.allSatisfy({
                 root.path != $0
                     && !root.path.hasPrefix($0 + "/")
@@ -3995,6 +6397,11 @@ enum WQPatchTransaction {
             .appendingPathComponent(journalName)
     }
 
+    private static func isLegacyMigrationStagingName(_ name: String) -> Bool {
+        guard name.hasPrefix(legacyMigrationStagingPrefix) else { return false }
+        return UUID(uuidString: String(name.dropFirst(legacyMigrationStagingPrefix.count))) != nil
+    }
+
     private static func writeJournal(_ journal: inout Journal, to url: URL) throws {
         try validateJournalEntryCounts(journal)
         let encoder = PropertyListEncoder()
@@ -4160,13 +6567,16 @@ private enum SecurePatchFileSystem {
     struct FileSnapshot: Equatable {
         let data: Data
         let mode: UInt16
+        let identity: WQPatchFileIdentity
     }
 
     private static let directoryFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
     private static let readFlags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW
 
-    static func canonicalRoot(_ url: URL) throws -> URL {
-        guard url.isFileURL,
+    static func canonicalRoot(_ url: URL, forBundleIdentifier bundleID: String) throws -> URL {
+        guard try WQPatchCodec.canonicalBundle(bundleID) == bundleID,
+              !bundleID.hasPrefix("systemgroup."),
+              url.isFileURL,
               url.path.hasPrefix("/") else {
             throw WQPatchError.unsafePath
         }
@@ -4189,10 +6599,16 @@ private enum SecurePatchFileSystem {
 #if os(iOS)
         let components = root.pathComponents
         let applicationMarker = ["private", "var", "mobile", "Containers", "Data", "Application"]
-        let isApplicationContainer = components.count == applicationMarker.count + 2
-            && Array(components.suffix(applicationMarker.count + 2).dropLast(1).dropFirst()) == applicationMarker
-            && UUID(uuidString: components.last ?? "") != nil
-        guard isApplicationContainer else {
+        let appGroupMarker = ["private", "var", "mobile", "Containers", "Shared", "AppGroup"]
+        func hasContainerShape(_ marker: [String]) -> Bool {
+            components.count == marker.count + 2
+                && Array(components.suffix(marker.count + 2).dropLast().dropFirst()) == marker
+                && UUID(uuidString: components.last ?? "") != nil
+        }
+        let permitted = bundleID.hasPrefix("group.")
+            ? hasContainerShape(appGroupMarker)
+            : hasContainerShape(applicationMarker)
+        guard permitted else {
             throw WQPatchError.unsafePath
         }
 #endif
@@ -4208,6 +6624,18 @@ private enum SecurePatchFileSystem {
               info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else {
             throw WQPatchError.recoveryRequired
         }
+    }
+
+    static func directoryIdentity(at url: URL) throws -> WQPatchDirectoryIdentity {
+        let fd = open(url.path, directoryFlags)
+        guard fd >= 0 else { throw WQPatchError.recoveryRequired }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0,
+              info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else {
+            throw WQPatchError.recoveryRequired
+        }
+        return WQPatchDirectoryIdentity(device: UInt64(info.st_dev), inode: UInt64(info.st_ino))
     }
 
     static func withTransactionLock<T>(at directory: URL, operation: () throws -> T) throws -> T {
@@ -4229,6 +6657,35 @@ private enum SecurePatchFileSystem {
             throw WQPatchError.recoveryRequired
         }
         while flock(lockFD, LOCK_EX) != 0 {
+            if errno != EINTR { throw WQPatchError.recoveryRequired }
+        }
+        defer { _ = flock(lockFD, LOCK_UN) }
+        return try operation()
+    }
+
+    static func withReadTransactionLock<T>(at directory: URL, operation: () throws -> T) throws -> T {
+        let directoryFD = open(directory.path, directoryFlags)
+        guard directoryFD >= 0 else {
+            if errno == ENOENT || errno == ENOTDIR { return try operation() }
+            throw WQPatchError.recoveryRequired
+        }
+        let lockFD = "transactions.lock".withCString {
+            openat(directoryFD, $0, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        }
+        let lockError = errno
+        close(directoryFD)
+        guard lockFD >= 0 else {
+            if lockError == ENOENT { return try operation() }
+            throw WQPatchError.recoveryRequired
+        }
+        defer { close(lockFD) }
+
+        var info = stat()
+        guard fstat(lockFD, &info) == 0,
+              info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
+            throw WQPatchError.recoveryRequired
+        }
+        while flock(lockFD, LOCK_SH) != 0 {
             if errno != EINTR { throw WQPatchError.recoveryRequired }
         }
         defer { _ = flock(lockFD, LOCK_UN) }
@@ -4289,7 +6746,11 @@ private enum SecurePatchFileSystem {
                   after.st_mtimespec.tv_nsec == opened.st_mtimespec.tv_nsec else {
                 throw WQPatchError.targetModified
             }
-            return FileSnapshot(data: data, mode: UInt16(opened.st_mode & 0o7777))
+            return FileSnapshot(
+                data: data,
+                mode: UInt16(opened.st_mode & 0o7777),
+                identity: WQPatchFileIdentity(device: UInt64(opened.st_dev), inode: UInt64(opened.st_ino))
+            )
         }
     }
 
@@ -4299,6 +6760,288 @@ private enum SecurePatchFileSystem {
         }
     }
 
+    // Final-operation TOCTOU: validating the destination and then calling an
+    // unconditional renameat/unlinkat lets an external process swap the leaf
+    // in between and have its content overwritten or deleted. The pattern
+    // below (same quarantine idea as removeEmptyDirectories) never destroys
+    // an unverified name: the leaf is first moved, with RENAME_EXCL, to a
+    // unique quarantine name and verified there; only that verified inode
+    // is unlinked. A mismatch is renamed back with RENAME_EXCL; if another
+    // leaf appeared meanwhile, the quarantine is left intact and
+    // recoveryRequired is thrown instead of deleting foreign content.
+    // Crash windows: leaf absent with a .wqpatch-replace-* quarantine
+    // present means the verified original is preserved in the quarantine and
+    // the operation must be treated as recoveryRequired, never as success.
+    private static func renameExclusively(parent: Int32, from: String, to: String) -> Int32 {
+        renameExclusively(fromParent: parent, from: from, toParent: parent, to: to)
+    }
+
+    private static func renameExclusively(
+        fromParent: Int32,
+        from: String,
+        toParent: Int32,
+        to: String
+    ) -> Int32 {
+        let result = from.withCString { fromName in
+            to.withCString { toName in
+                renameatx_np(fromParent, fromName, toParent, toName, UInt32(RENAME_EXCL))
+            }
+        }
+        let renameError = errno
+        return result == 0 ? 0 : renameError
+    }
+
+    private static func syncDirectory(_ fd: Int32) -> Int32 {
+#if WQPATCH_TESTING
+        if let injectedError = WQPatchTransaction.testNextDirectorySyncError {
+            WQPatchTransaction.testNextDirectorySyncError = nil
+            return injectedError
+        }
+#endif
+        guard fsync(fd) != 0 else { return 0 }
+        return errno
+    }
+
+    static func renameDirectoryExclusively(from: URL, to: URL) throws {
+        let source = from.standardizedFileURL
+        let destination = to.standardizedFileURL
+        let parent = source.deletingLastPathComponent()
+        guard parent == destination.deletingLastPathComponent(),
+              source.lastPathComponent != destination.lastPathComponent(),
+              !source.lastPathComponent.contains("/"),
+              !destination.lastPathComponent.contains("/") else {
+            throw WQPatchError.recoveryRequired
+        }
+        let parentFD = open(parent.path, directoryFlags)
+        guard parentFD >= 0 else { throw WQPatchError.recoveryRequired }
+        defer { close(parentFD) }
+
+        var before = stat()
+        guard source.lastPathComponent.withCString({
+            fstatat(parentFD, $0, &before, AT_SYMLINK_NOFOLLOW)
+        }) == 0,
+              before.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else {
+            throw WQPatchError.recoveryRequired
+        }
+#if WQPATCH_TESTING
+        do {
+            try WQPatchTransaction.testBeforeDirectoryRename?(
+                parentFD,
+                source.lastPathComponent,
+                destination.lastPathComponent
+            )
+        } catch {
+            throw WQPatchError.recoveryRequired
+        }
+#endif
+        let renameError = renameExclusively(
+            fromParent: parentFD,
+            from: source.lastPathComponent,
+            toParent: parentFD,
+            to: destination.lastPathComponent
+        )
+        guard renameError == 0 else { throw WQPatchError.recoveryRequired }
+
+        var after = stat()
+        guard destination.lastPathComponent.withCString({
+            fstatat(parentFD, $0, &after, AT_SYMLINK_NOFOLLOW)
+        }) == 0,
+              after.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR),
+              before.st_dev == after.st_dev,
+              before.st_ino == after.st_ino else {
+            throw WQPatchError.recoveryRequired
+        }
+#if WQPATCH_TESTING
+        do {
+            try WQPatchTransaction.testAfterDirectoryRename?(
+                parentFD,
+                source.lastPathComponent,
+                destination.lastPathComponent
+            )
+        } catch {
+            throw WQPatchError.recoveryRequired
+        }
+#endif
+        guard syncDirectory(parentFD) == 0 else { throw WQPatchError.recoveryRequired }
+    }
+
+    private static func fileIdentityAt(parent: Int32, name: String) -> WQPatchFileIdentity? {
+        var info = stat()
+        let result = name.withCString { fstatat(parent, $0, &info, AT_SYMLINK_NOFOLLOW) }
+        guard result == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { return nil }
+        return WQPatchFileIdentity(device: UInt64(info.st_dev), inode: UInt64(info.st_ino))
+    }
+
+    private static func restoreQuarantineEntry(
+        parent: Int32,
+        quarantine: String,
+        leaf: String,
+        identity: WQPatchFileIdentity,
+        expectedDigest: Data,
+        expectedMode: UInt16
+    ) -> Bool {
+        guard fileIdentityAt(parent: parent, name: quarantine) == identity else { return false }
+        let beforeMove: FileSnapshot
+        do {
+            guard let snapshot = try readAt(parent: parent, leaf: quarantine),
+                  snapshot.identity == identity,
+                  snapshot.mode == expectedMode,
+                  WQPatchCodec.digest(snapshot.data) == expectedDigest else {
+                return false
+            }
+            beforeMove = snapshot
+        } catch {
+            return false
+        }
+        guard renameExclusively(parent: parent, from: quarantine, to: leaf) == 0,
+              fileIdentityAt(parent: parent, name: leaf) == beforeMove.identity else {
+            return false
+        }
+        do {
+            guard let restored = try readAt(parent: parent, leaf: leaf),
+                  restored.identity == identity,
+                  restored.mode == expectedMode,
+                  WQPatchCodec.digest(restored.data) == expectedDigest else {
+                return false
+            }
+        } catch {
+            return false
+        }
+        return syncDirectory(parent) == 0
+    }
+
+    /// Unlinks only if the name still denotes the exact verified inode.
+    private static func unlinkVerified(
+        parent: Int32,
+        name: String,
+        identity: WQPatchFileIdentity,
+        expectedDigest: Data,
+        expectedMode: UInt16
+    ) -> Bool {
+        guard !name.isEmpty, !name.contains("/"), !name.contains("\\") else { return false }
+        let quarantineDirectory = ".wqpatch-unlink-\(UUID().uuidString)"
+        guard quarantineDirectory.withCString({
+            mkdirat(parent, $0, mode_t(0o700))
+        }) == 0 else {
+            return false
+        }
+        let quarantineFD = quarantineDirectory.withCString {
+            openat(parent, $0, directoryFlags)
+        }
+        guard quarantineFD >= 0 else {
+            _ = quarantineDirectory.withCString { unlinkat(parent, $0, AT_REMOVEDIR) }
+            return false
+        }
+        var directoryOpen = true
+        defer {
+            if directoryOpen { close(quarantineFD) }
+        }
+        guard fchmod(quarantineFD, mode_t(0o700)) == 0,
+              syncDirectory(parent) == 0 else {
+            close(quarantineFD)
+            directoryOpen = false
+            _ = quarantineDirectory.withCString { unlinkat(parent, $0, AT_REMOVEDIR) }
+            return false
+        }
+
+        func restoreEntry() -> Bool {
+            let restoreError = renameExclusively(
+                fromParent: quarantineFD,
+                from: "entry",
+                toParent: parent,
+                to: name
+            )
+            guard restoreError == 0 else { return false }
+            return syncDirectory(quarantineFD) == 0 && syncDirectory(parent) == 0
+        }
+
+        let moveError = renameExclusively(
+            fromParent: parent,
+            from: name,
+            toParent: quarantineFD,
+            to: "entry"
+        )
+        guard moveError == 0 else {
+            close(quarantineFD)
+            directoryOpen = false
+            _ = quarantineDirectory.withCString { unlinkat(parent, $0, AT_REMOVEDIR) }
+            return false
+        }
+        guard syncDirectory(parent) == 0, syncDirectory(quarantineFD) == 0 else {
+            _ = restoreEntry()
+            return false
+        }
+
+        let entryFD = "entry".withCString { openat(quarantineFD, $0, readFlags) }
+        guard entryFD >= 0 else {
+            _ = restoreEntry()
+            return false
+        }
+        var openedInfo = stat()
+        let openedMatches = fstat(entryFD, &openedInfo) == 0
+            && openedInfo.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG)
+            && WQPatchFileIdentity(
+                device: UInt64(openedInfo.st_dev),
+                inode: UInt64(openedInfo.st_ino)
+            ) == identity
+        guard openedMatches else {
+            close(entryFD)
+            _ = restoreEntry()
+            return false
+        }
+#if WQPATCH_TESTING
+        WQPatchTransaction.testBeforeUnlinkVerified?(quarantineFD, "entry")
+#endif
+        guard flock(entryFD, LOCK_EX | LOCK_NB) == 0 else {
+            close(entryFD)
+            _ = restoreEntry()
+            return false
+        }
+        let latest: FileSnapshot?
+        do {
+            latest = try readAt(parent: quarantineFD, leaf: "entry")
+        } catch {
+            close(entryFD)
+            _ = restoreEntry()
+            return false
+        }
+        var finalInfo = stat()
+        let finalDescriptorMatches = fstat(entryFD, &finalInfo) == 0
+            && finalInfo.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG)
+            && WQPatchFileIdentity(
+                device: UInt64(finalInfo.st_dev),
+                inode: UInt64(finalInfo.st_ino)
+            ) == identity
+            && UInt16(finalInfo.st_mode & 0o7777) == expectedMode
+        guard let latest,
+              latest.identity == identity,
+              latest.mode == expectedMode,
+              WQPatchCodec.digest(latest.data) == expectedDigest,
+              finalDescriptorMatches,
+              fileIdentityAt(parent: quarantineFD, name: "entry") == identity else {
+            close(entryFD)
+            _ = restoreEntry()
+            return false
+        }
+        let unlinkResult = "entry".withCString { unlinkat(quarantineFD, $0, 0) }
+        let unlinkError = errno
+        close(entryFD)
+        guard unlinkResult == 0, syncDirectory(quarantineFD) == 0 else {
+            if unlinkResult != 0, unlinkError == EINTR {
+                _ = restoreEntry()
+            }
+            return false
+        }
+
+        close(quarantineFD)
+        directoryOpen = false
+        guard quarantineDirectory.withCString({ unlinkat(parent, $0, AT_REMOVEDIR) }) == 0,
+              syncDirectory(parent) == 0 else {
+            return false
+        }
+        return true
+    }
+
     static func atomicReplace(
         _ data: Data,
         relativePath: String,
@@ -4306,6 +7049,7 @@ private enum SecurePatchFileSystem {
         expectedCurrentDigest: Data?,
         expectedAbsent: Bool,
         expectedCurrentMode: UInt16?,
+        expectedCurrentIdentity: WQPatchFileIdentity? = nil,
         mode: UInt16
     ) throws {
         let path = try WQPatchCodec.canonicalRelative(relativePath)
@@ -4315,7 +7059,8 @@ private enum SecurePatchFileSystem {
                 current,
                 digest: expectedCurrentDigest,
                 absent: expectedAbsent,
-                mode: expectedCurrentMode
+                mode: expectedCurrentMode,
+                identity: expectedCurrentIdentity
             )
             let temporary = ".wqpatch-\(UUID().uuidString)"
             let fd = temporary.withCString {
@@ -4323,25 +7068,128 @@ private enum SecurePatchFileSystem {
             }
             guard fd >= 0 else { throw WQPatchError.applyFailed }
             defer { close(fd) }
+            var temporaryIdentity: WQPatchFileIdentity?
+            var temporaryInstalled = false
             do {
                 try writeAll(data, fd: fd)
                 guard fchmod(fd, mode_t(mode)) == 0, fsync(fd) == 0 else {
                     throw WQPatchError.applyFailed
                 }
+                var temporaryInfo = stat()
+                guard fstat(fd, &temporaryInfo) == 0 else { throw WQPatchError.applyFailed }
+                temporaryIdentity = WQPatchFileIdentity(
+                    device: UInt64(temporaryInfo.st_dev),
+                    inode: UInt64(temporaryInfo.st_ino)
+                )
                 let latest = try readAt(parent: parent, leaf: leaf)
                 try assertExpected(
                     latest,
                     digest: expectedCurrentDigest,
                     absent: expectedAbsent,
-                    mode: expectedCurrentMode
+                    mode: expectedCurrentMode,
+                    identity: expectedCurrentIdentity
                 )
-                let renamed = temporary.withCString { temporaryName in
-                    leaf.withCString { leafName in renameat(parent, temporaryName, parent, leafName) }
+#if WQPATCH_TESTING
+                try WQPatchTransaction.testBeforeFinalReplace?()
+#endif
+                if expectedAbsent {
+                    // Install only if the leaf is still absent; an externally
+                    // created leaf is preserved and reported, never replaced.
+                    let installError = renameExclusively(parent: parent, from: temporary, to: leaf)
+                    if installError == EEXIST { throw WQPatchError.targetModified }
+                    guard installError == 0 else { throw WQPatchError.applyFailed }
+                    temporaryInstalled = true
+                } else {
+                    guard let latest else { throw WQPatchError.targetModified }
+                    // Verify the quarantined inode against digest/mode and
+                    // the exact identity just validated, even when the
+                    // caller did not supply an identity.
+                    let verifiedIdentity = expectedCurrentIdentity ?? latest.identity
+                    let quarantine = ".wqpatch-replace-\(UUID().uuidString)"
+                    let quarantineError = renameExclusively(parent: parent, from: leaf, to: quarantine)
+                    if quarantineError == ENOENT { throw WQPatchError.targetModified }
+                    guard quarantineError == 0 else { throw WQPatchError.applyFailed }
+                    if syncDirectory(parent) != 0 {
+                        guard restoreQuarantineEntry(
+                            parent: parent,
+                            quarantine: quarantine,
+                            leaf: leaf,
+                            identity: verifiedIdentity,
+                            expectedDigest: WQPatchCodec.digest(latest.data),
+                            expectedMode: latest.mode
+                        ) else {
+                            throw WQPatchError.recoveryRequired
+                        }
+                        throw WQPatchError.applyFailed
+                    }
+                    let quarantined: FileSnapshot
+                    do {
+                        guard let snapshot = try readAt(parent: parent, leaf: quarantine) else {
+                            throw WQPatchError.targetModified
+                        }
+                        try assertExpected(
+                            snapshot,
+                            digest: expectedCurrentDigest,
+                            absent: false,
+                            mode: expectedCurrentMode,
+                            identity: verifiedIdentity
+                        )
+                        quarantined = snapshot
+                    } catch {
+                        // Restore only the original verified inode and bytes;
+                        // otherwise preserve the quarantine for recovery.
+                        guard restoreQuarantineEntry(
+                            parent: parent,
+                            quarantine: quarantine,
+                            leaf: leaf,
+                            identity: verifiedIdentity,
+                            expectedDigest: WQPatchCodec.digest(latest.data),
+                            expectedMode: latest.mode
+                        ) else {
+                            throw WQPatchError.recoveryRequired
+                        }
+                        throw WQPatchError.targetModified
+                    }
+                    let installError = renameExclusively(parent: parent, from: temporary, to: leaf)
+                    guard installError == 0 else {
+                        if installError != EEXIST,
+                           restoreQuarantineEntry(
+                               parent: parent,
+                               quarantine: quarantine,
+                               leaf: leaf,
+                               identity: quarantined.identity,
+                               expectedDigest: WQPatchCodec.digest(quarantined.data),
+                               expectedMode: quarantined.mode
+                           ) {
+                            throw WQPatchError.applyFailed
+                        }
+                        // An external leaf now exists, or restoring the
+                        // verified original failed: the quarantine stays
+                        // intact for recovery; only our temp is removed.
+                        throw WQPatchError.recoveryRequired
+                    }
+                    temporaryInstalled = true
+                    guard unlinkVerified(
+                        parent: parent,
+                        name: quarantine,
+                        identity: quarantined.identity,
+                        expectedDigest: WQPatchCodec.digest(quarantined.data),
+                        expectedMode: quarantined.mode
+                    ) else {
+                        throw WQPatchError.recoveryRequired
+                    }
                 }
-                guard renamed == 0 else { throw WQPatchError.applyFailed }
-                guard fsync(parent) == 0 || errno == EINVAL else { throw WQPatchError.applyFailed }
+                guard syncDirectory(parent) == 0 else { throw WQPatchError.applyFailed }
             } catch {
-                _ = temporary.withCString { unlinkat(parent, $0, 0) }
+                if !temporaryInstalled, let temporaryIdentity {
+                    _ = unlinkVerified(
+                        parent: parent,
+                        name: temporary,
+                        identity: temporaryIdentity,
+                        expectedDigest: WQPatchCodec.digest(data),
+                        expectedMode: mode
+                    )
+                }
                 throw error
             }
         }
@@ -4351,18 +7199,70 @@ private enum SecurePatchFileSystem {
         relativePath: String,
         root: URL,
         expectedDigest: Data,
-        expectedMode: UInt16
+        expectedMode: UInt16,
+        expectedIdentity: WQPatchFileIdentity? = nil
     ) throws {
         let path = try WQPatchCodec.canonicalRelative(relativePath)
         try withParent(path, root: root, createParents: false) { parent, leaf in
             let current = try readAt(parent: parent, leaf: leaf)
             guard let current,
                   WQPatchCodec.digest(current.data) == expectedDigest,
-                  current.mode == expectedMode else {
+                  current.mode == expectedMode,
+                  expectedIdentity == nil || current.identity == expectedIdentity else {
                 throw WQPatchError.targetModified
             }
-            let status = leaf.withCString { unlinkat(parent, $0, 0) }
-            guard status == 0, fsync(parent) == 0 || errno == EINVAL else {
+#if WQPATCH_TESTING
+            try WQPatchTransaction.testBeforeFinalReplace?()
+#endif
+            let quarantine = ".wqpatch-replace-\(UUID().uuidString)"
+            let quarantineError = renameExclusively(parent: parent, from: leaf, to: quarantine)
+            if quarantineError == ENOENT { throw WQPatchError.targetModified }
+            guard quarantineError == 0 else { throw WQPatchError.applyFailed }
+            if syncDirectory(parent) != 0 {
+                guard restoreQuarantineEntry(
+                    parent: parent,
+                    quarantine: quarantine,
+                    leaf: leaf,
+                    identity: current.identity,
+                    expectedDigest: expectedDigest,
+                    expectedMode: expectedMode
+                ) else {
+                    throw WQPatchError.recoveryRequired
+                }
+                throw WQPatchError.applyFailed
+            }
+            let quarantined: FileSnapshot
+            do {
+                guard let snapshot = try readAt(parent: parent, leaf: quarantine),
+                      WQPatchCodec.digest(snapshot.data) == expectedDigest,
+                      snapshot.mode == expectedMode,
+                      snapshot.identity == current.identity else {
+                    throw WQPatchError.targetModified
+                }
+                quarantined = snapshot
+            } catch {
+                guard restoreQuarantineEntry(
+                    parent: parent,
+                    quarantine: quarantine,
+                    leaf: leaf,
+                    identity: current.identity,
+                    expectedDigest: expectedDigest,
+                    expectedMode: expectedMode
+                ) else {
+                    throw WQPatchError.recoveryRequired
+                }
+                throw WQPatchError.targetModified
+            }
+            guard unlinkVerified(
+                parent: parent,
+                name: quarantine,
+                identity: quarantined.identity,
+                expectedDigest: WQPatchCodec.digest(quarantined.data),
+                expectedMode: quarantined.mode
+            ) else {
+                throw WQPatchError.recoveryRequired
+            }
+            guard syncDirectory(parent) == 0 else {
                 throw WQPatchError.applyFailed
             }
         }
@@ -4392,7 +7292,7 @@ private enum SecurePatchFileSystem {
                     renameat(directoryFD, temporaryName, directoryFD, namePointer)
                 }
             }
-            guard result == 0, fsync(directoryFD) == 0 || errno == EINVAL else {
+            guard result == 0, fsync(directoryFD) == 0 else {
                 throw WQPatchError.recoveryRequired
             }
             let verified = try readSupportFile(name: name, directory: directory)
@@ -4440,7 +7340,7 @@ private enum SecurePatchFileSystem {
                 throw WQPatchError.cannotCreate
             }
             _ = temporary.withCString { unlinkat(directoryFD, $0, 0) }
-            guard fsync(directoryFD) == 0 || errno == EINVAL else {
+            guard fsync(directoryFD) == 0 else {
                 throw WQPatchError.cannotCreate
             }
             let verified = try readSupportFile(name: name, directory: directory)
@@ -4622,7 +7522,11 @@ private enum SecurePatchFileSystem {
               afterModificationNanosecondsMatch else {
             throw WQPatchError.recoveryRequired
         }
-        return FileSnapshot(data: data, mode: UInt16(opened.st_mode & 0o7777))
+        return FileSnapshot(
+            data: data,
+            mode: UInt16(opened.st_mode & 0o7777),
+            identity: WQPatchFileIdentity(device: UInt64(opened.st_dev), inode: UInt64(opened.st_ino))
+        )
     }
 
     static func missingDirectories(_ paths: [String], root: URL) throws -> [String] {
@@ -5165,14 +8069,19 @@ private enum SecurePatchFileSystem {
         after.st_mtimespec.tv_nsec == opened.st_mtimespec.tv_nsec else {
             throw WQPatchError.targetModified
         }
-        return FileSnapshot(data: data, mode: UInt16(opened.st_mode & 0o7777))
+        return FileSnapshot(
+            data: data,
+            mode: UInt16(opened.st_mode & 0o7777),
+            identity: WQPatchFileIdentity(device: UInt64(opened.st_dev), inode: UInt64(opened.st_ino))
+        )
     }
 
     private static func assertExpected(
         _ current: FileSnapshot?,
         digest: Data?,
         absent: Bool,
-        mode: UInt16?
+        mode: UInt16?,
+        identity: WQPatchFileIdentity?
     ) throws {
         if absent {
             guard current == nil else { throw WQPatchError.targetModified }
@@ -5180,7 +8089,8 @@ private enum SecurePatchFileSystem {
             guard let current,
                   let digest,
                   WQPatchCodec.digest(current.data) == digest,
-                  mode == nil || current.mode == mode else {
+                  mode == nil || current.mode == mode,
+                  identity == nil || current.identity == identity else {
                 throw WQPatchError.targetModified
             }
         }
@@ -5282,7 +8192,7 @@ public final class WQPatchManager: NSObject {
             let bundles = try bundleIDs.map(WQPatchCodec.canonicalBundle)
             guard !bundles.isEmpty,
                   Set(bundles).count == bundles.count,
-                  bundles.allSatisfy({ !$0.hasPrefix("group.") && !$0.hasPrefix("systemgroup.") }) else {
+                  bundles.allSatisfy({ !$0.hasPrefix("systemgroup.") }) else {
                 throw WQPatchError.invalidBundle
             }
             let now = Date()
@@ -5380,11 +8290,14 @@ public final class WQPatchManager: NSObject {
             let bundles = try bundleIdentifiers.map(WQPatchCodec.canonicalBundle)
             guard !bundles.isEmpty,
                   Set(bundles).count == bundles.count,
-                  bundles.allSatisfy({ !$0.hasPrefix("group.") && !$0.hasPrefix("systemgroup.") }),
+                  bundles.allSatisfy({ !$0.hasPrefix("systemgroup.") }),
                   let bundle = bundles.first else {
                 throw WQPatchError.invalidBundle
             }
-            let root = try SecurePatchFileSystem.canonicalRoot(URL(fileURLWithPath: container, isDirectory: true))
+            let root = try SecurePatchFileSystem.canonicalRoot(
+                URL(fileURLWithPath: container, isDirectory: true),
+                forBundleIdentifier: bundleID
+            )
             var rules: [WQPatchRule] = []
             var directories: [WQPatchDirectory] = []
             var enumerationFailed = false
@@ -5507,12 +8420,13 @@ public final class WQPatchManager: NSObject {
         )
     }
 
-    @objc(applyPatchWithPath:container:bundleID:password:error:)
+    @objc(applyPatchWithPath:container:bundleID:password:previewToken:error:)
     public static func applyPatch(
         path: String,
         container: String,
         bundleID: String,
         password: String,
+        previewToken: String,
         error: NSErrorPointer
     ) -> Bool {
         do {
@@ -5525,43 +8439,94 @@ public final class WQPatchManager: NSObject {
             guard project.allBundleIdentifiers.first == bundle else {
                 throw WQPatchError.invalidBundle
             }
+            let containerRoot = URL(fileURLWithPath: container, isDirectory: true)
+            try adoptOriginal3105Transaction(project: project, roots: [bundle: containerRoot])
             let backupRoot = try patchBackupRoot()
             _ = try WQPatchTransaction.apply(
                 project: project,
-                containerRoot: URL(fileURLWithPath: container, isDirectory: true),
-                backupRoot: backupRoot
+                containerRoot: containerRoot,
+                backupRoot: backupRoot,
+                expectedPreviewToken: previewToken
             )
             return true
         } catch let caughtError {
-            error?.pointee = NSError(domain: "WQPatch", code: 2, userInfo: [
+            let code: Int
+            if let patchError = caughtError as? WQPatchError, case .stalePreview = patchError {
+                code = 15
+            } else {
+                code = 2
+            }
+            error?.pointee = NSError(domain: "WQPatch", code: code, userInfo: [
                 NSLocalizedDescriptionKey: caughtError.localizedDescription
             ])
             return false
         }
     }
 
-    @objc(applyPatchWithPath:containers:password:error:)
+    @objc(applyPatchWithPath:containers:password:previewToken:error:)
     public static func applyPatch(
         path: String,
         containers: [String: String],
         password: String,
+        previewToken: String,
         error: NSErrorPointer
     ) -> Bool {
         do {
             let data = try currentPackageData(at: URL(fileURLWithPath: path), password: password)
             let project = try WQPatchCodec.decode(data, password: password.isEmpty ? nil : password)
             let roots = containers.mapValues { URL(fileURLWithPath: $0, isDirectory: true) }
+            try adoptOriginal3105Transaction(project: project, roots: roots)
             _ = try WQPatchTransaction.apply(
+                project: project,
+                containerRoots: roots,
+                backupRoot: patchBackupRoot(),
+                expectedPreviewToken: previewToken
+            )
+            return true
+        } catch let caughtError {
+            let code: Int
+            if let patchError = caughtError as? WQPatchError, case .stalePreview = patchError {
+                code = 15
+            } else {
+                code = 2
+            }
+            error?.pointee = NSError(domain: "WQPatch", code: code, userInfo: [
+                NSLocalizedDescriptionKey: caughtError.localizedDescription
+            ])
+            return false
+        }
+    }
+
+    @objc(previewPatchWithPath:containers:password:error:)
+    public static func previewPatch(
+        path: String,
+        containers: [String: String],
+        password: String,
+        error: NSErrorPointer
+    ) -> [[String: Any]]? {
+        do {
+            let packageData = try currentPackageData(at: URL(fileURLWithPath: path), password: password)
+            let project = try WQPatchCodec.decode(
+                packageData,
+                password: password.isEmpty ? nil : password
+            )
+            let roots = containers.mapValues { URL(fileURLWithPath: $0, isDirectory: true) }
+            // Preview/inspection must not mutate journals or backups, so
+            // legacy adoption deliberately does not run here; it runs on
+            // the execution path after user confirmation. If an unadopted
+            // legacy transaction exists, this preview may not see it, and
+            // execution adoption plus receipt revalidation will surface any
+            // state difference as stalePreview instead of acting blindly.
+            return try WQPatchTransaction.previewApply(
                 project: project,
                 containerRoots: roots,
                 backupRoot: patchBackupRoot()
             )
-            return true
         } catch let caughtError {
-            error?.pointee = NSError(domain: "WQPatch", code: 2, userInfo: [
+            error?.pointee = NSError(domain: "WQPatch", code: 10, userInfo: [
                 NSLocalizedDescriptionKey: caughtError.localizedDescription
             ])
-            return false
+            return nil
         }
     }
 
@@ -5600,9 +8565,46 @@ public final class WQPatchManager: NSObject {
         password: String,
         error: NSErrorPointer
     ) -> Bool {
+        restorePatch(
+            path: path,
+            containers: containers,
+            password: password,
+            allowChangedTargets: false,
+            error: error
+        )
+    }
+
+    @objc(restorePatchWithPath:containers:password:allowChangedTargets:error:)
+    public static func restorePatch(
+        path: String,
+        containers: [String: String],
+        password: String,
+        allowChangedTargets: Bool,
+        error: NSErrorPointer
+    ) -> Bool {
+        restorePatch(
+            path: path,
+            containers: containers,
+            password: password,
+            previewToken: nil,
+            allowChangedTargets: allowChangedTargets,
+            error: error
+        )
+    }
+
+    @objc(restorePatchWithPath:containers:password:previewToken:allowChangedTargets:error:)
+    public static func restorePatch(
+        path: String,
+        containers: [String: String],
+        password: String,
+        previewToken: String?,
+        allowChangedTargets: Bool,
+        error: NSErrorPointer
+    ) -> Bool {
         do {
             let data = try Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe)
             let project = try WQPatchCodec.decode(data, password: password.isEmpty ? nil : password)
+            let targetRoots = containers.mapValues { URL(fileURLWithPath: $0, isDirectory: true) }
             let backupRoots = [try patchBackupRoot(), try legacyPatchBackupRoot()]
             var backupRoot: URL?
             for root in backupRoots {
@@ -5623,18 +8625,156 @@ public final class WQPatchManager: NSObject {
             guard let backupRoot else {
                 throw WQPatchError.restoreFailed
             }
-            let targetRoots = containers.mapValues { URL(fileURLWithPath: $0, isDirectory: true) }
             try WQPatchTransaction.restore(
                 projectID: project.id,
                 containerRoots: targetRoots,
-                backupRoot: backupRoot
+                backupRoot: backupRoot,
+                allowChangedTargets: allowChangedTargets,
+                previewToken: previewToken
             )
             return true
         } catch let caughtError {
-            error?.pointee = NSError(domain: "WQPatch", code: 3, userInfo: [
+            let code: Int
+            if let patchError = caughtError as? WQPatchError, case .stalePreview = patchError {
+                code = 15
+            } else {
+                code = 3
+            }
+            error?.pointee = NSError(domain: "WQPatch", code: code, userInfo: [
                 NSLocalizedDescriptionKey: caughtError.localizedDescription
             ])
             return false
+        }
+    }
+
+    @objc(adoptLegacy3105WithPath:containers:password:previewToken:error:)
+    public static func adoptLegacy3105(
+        path: String,
+        containers: [String: String],
+        password: String,
+        previewToken: String,
+        error: NSErrorPointer
+    ) -> Bool {
+        do {
+            guard !previewToken.isEmpty else { throw WQPatchError.stalePreview }
+            let packageData = try currentPackageData(
+                at: URL(fileURLWithPath: path),
+                password: password
+            )
+            let project = try WQPatchCodec.decode(
+                packageData,
+                password: password.isEmpty ? nil : password
+            )
+            let roots = containers.mapValues { URL(fileURLWithPath: $0, isDirectory: true) }
+            guard try WQPatchTransaction.adoptLegacy3105Transaction(
+                project: project,
+                containerRoots: roots,
+                legacyBackupRoot: original3105BackupRoot(),
+                backupRoot: patchBackupRoot(),
+                otherBackupRoots: [legacyPatchBackupRoot()],
+                expectedLegacyPreviewToken: previewToken
+            ) else {
+                throw WQPatchError.stalePreview
+            }
+            return true
+        } catch let caughtError {
+            let code: Int
+            if let patchError = caughtError as? WQPatchError {
+                switch patchError {
+                case .stalePreview, .legacyMigrationUnsafe, .targetModified:
+                    code = 15
+                default:
+                    code = 11
+                }
+            } else {
+                code = 11
+            }
+            error?.pointee = NSError(domain: "WQPatch", code: code, userInfo: [
+                NSLocalizedDescriptionKey: caughtError.localizedDescription
+            ])
+            return false
+        }
+    }
+
+    @objc(prepareRestorePreviewWithPath:containers:password:allowChangedTargets:error:)
+    public static func prepareRestorePreview(
+        path: String,
+        containers: [String: String],
+        password: String,
+        allowChangedTargets: Bool,
+        error: NSErrorPointer
+    ) -> NSDictionary? {
+        do {
+            let packageData = try currentPackageData(at: URL(fileURLWithPath: path), password: password)
+            let project = try WQPatchCodec.decode(
+                packageData,
+                password: password.isEmpty ? nil : password
+            )
+            let roots = containers.mapValues { URL(fileURLWithPath: $0, isDirectory: true) }
+            return try WQPatchTransaction.restorePreview(
+                project: project,
+                containerRoots: roots,
+                backupRoots: [try patchBackupRoot(), try legacyPatchBackupRoot()],
+                legacyBackupRoots: [try original3105BackupRoot()],
+                allowChangedTargets: allowChangedTargets
+            ) as NSDictionary
+        } catch let caughtError {
+            let code: Int
+            if let patchError = caughtError as? WQPatchError, case .stalePreview = patchError {
+                code = 15
+            } else {
+                code = 11
+            }
+            error?.pointee = NSError(domain: "WQPatch", code: code, userInfo: [
+                NSLocalizedDescriptionKey: caughtError.localizedDescription
+            ])
+            return nil
+        }
+    }
+
+    @objc(restorePreviewWithPath:containers:password:error:)
+    public static func restorePreview(
+        path: String,
+        containers: [String: String],
+        password: String,
+        error: NSErrorPointer
+    ) -> NSDictionary? {
+        restorePreview(
+            path: path,
+            containers: containers,
+            password: password,
+            allowChangedTargets: false,
+            error: error
+        )
+    }
+
+    @objc(restorePreviewWithPath:containers:password:allowChangedTargets:error:)
+    public static func restorePreview(
+        path: String,
+        containers: [String: String],
+        password: String,
+        allowChangedTargets: Bool,
+        error: NSErrorPointer
+    ) -> NSDictionary? {
+        do {
+            let packageData = try currentPackageData(at: URL(fileURLWithPath: path), password: password)
+            let project = try WQPatchCodec.decode(
+                packageData,
+                password: password.isEmpty ? nil : password
+            )
+            let roots = containers.mapValues { URL(fileURLWithPath: $0, isDirectory: true) }
+            return try WQPatchTransaction.restorePreview(
+                project: project,
+                containerRoots: roots,
+                backupRoots: [try patchBackupRoot(), try legacyPatchBackupRoot()],
+                legacyBackupRoots: [try original3105BackupRoot()],
+                allowChangedTargets: allowChangedTargets
+            ) as NSDictionary
+        } catch let caughtError {
+            error?.pointee = NSError(domain: "WQPatch", code: 11, userInfo: [
+                NSLocalizedDescriptionKey: caughtError.localizedDescription
+            ])
+            return nil
         }
     }
 
@@ -5905,24 +9045,74 @@ public final class WQPatchManager: NSObject {
     }
 
     private static func patchBackupRoot() throws -> URL {
-        try FileManager.default.url(
+        guard let supportDirectory = FileManager.default.urls(
             for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: true
-        )
+            in: .userDomainMask
+        ).first else {
+            throw WQPatchError.cannotCreate
+        }
+        return supportDirectory
         .appendingPathComponent("WQFiles", isDirectory: true)
         .appendingPathComponent("PatchBackups", isDirectory: true)
     }
 
     private static func legacyPatchBackupRoot() throws -> URL {
-        try FileManager.default.url(
+        guard let documentsDirectory = FileManager.default.urls(
             for: .documentDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: true
+            in: .userDomainMask
+        ).first else {
+            throw WQPatchError.cannotCreate
+        }
+        return documentsDirectory.appendingPathComponent("PatchBackups", isDirectory: true)
+    }
+
+    private static func original3105PatchRoot() throws -> URL {
+        guard let supportDirectory = FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first else {
+            throw WQPatchError.cannotCreate
+        }
+        return supportDirectory.appendingPathComponent("PatchProjects", isDirectory: true)
+    }
+
+    private static func original3105BackupRoot() throws -> URL {
+        try original3105PatchRoot().appendingPathComponent("Backups", isDirectory: true)
+    }
+
+    private static func adoptOriginal3105Transaction(
+        project: WQPatchProject,
+        roots: [String: URL]
+    ) throws {
+        _ = try WQPatchTransaction.adoptLegacy3105Transaction(
+            project: project,
+            containerRoots: roots,
+            legacyBackupRoot: original3105BackupRoot(),
+            backupRoot: patchBackupRoot(),
+            otherBackupRoots: [try legacyPatchBackupRoot()]
         )
-        .appendingPathComponent("PatchBackups", isDirectory: true)
+    }
+
+    @objc(migrateLegacyPackagesWithError:)
+    public static func migrateLegacyPackages(error: NSErrorPointer) -> [String]? {
+        do {
+            let documents = try FileManager.default.url(
+                for: .documentDirectory,
+                in: .userDomainMask,
+                appropriateFor: nil,
+                create: true
+            )
+            let migrated = try WQPatchPackageStore.migrateLegacyPackages(
+                from: original3105PatchRoot(),
+                to: documents.appendingPathComponent("Patches", isDirectory: true)
+            )
+            return migrated.map(\.path)
+        } catch let caughtError {
+            error?.pointee = NSError(domain: "WQPatch", code: 14, userInfo: [
+                NSLocalizedDescriptionKey: caughtError.localizedDescription
+            ])
+            return nil
+        }
     }
 
     @objc public static func inspectPatch(path: String) -> [String: Any]? {
@@ -5939,6 +9129,46 @@ public final class WQPatchManager: NSObject {
             result["bundleIdentifiers"] = project.allBundleIdentifiers
         }
         return result
+    }
+
+    @objc(inspectPatchWithPath:password:error:)
+    public static func inspectPatch(
+        path: String,
+        password: String,
+        error: NSErrorPointer
+    ) -> [String: Any]? {
+        do {
+            let packageURL = URL(fileURLWithPath: path)
+            let data = try readRegularPackage(at: packageURL)
+            let summary = try WQPatchCodec.inspect(data)
+            let project = try WQPatchCodec.decode(
+                data,
+                password: summary.isPasswordProtected ? password : nil
+            )
+            let ruleBytes = project.rules.reduce(Int64(0)) {
+                $0 + Int64($1.replacementData.count)
+            }
+            let packageSize = Int64(data.count)
+            return [
+                "packageID": summary.packageID.uuidString,
+                "name": project.name,
+                "author": project.author,
+                "isPrivate": project.isPrivate,
+                "isPasswordProtected": summary.isPasswordProtected,
+                "schemaVersion": summary.schemaVersion,
+                "format": path.lowercased().hasSuffix(".3105pass") ? ".3105pass" : ".3105",
+                "bundleIdentifiers": project.allBundleIdentifiers,
+                "ruleCount": project.rules.count,
+                "directoryCount": project.directories.count,
+                "replacementBytes": ruleBytes,
+                "packageSize": packageSize
+            ] as [String: Any]
+        } catch let caughtError {
+            error?.pointee = NSError(domain: "WQPatch", code: 9, userInfo: [
+                NSLocalizedDescriptionKey: caughtError.localizedDescription
+            ])
+            return nil
+        }
     }
 
     @objc(installationStatusWithPath:container:password:error:)

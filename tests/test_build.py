@@ -3,6 +3,7 @@ from __future__ import annotations   # "X | None" hints on Xcode's Python 3.9
 
 import os
 import plistlib
+import re
 import stat
 import shutil
 import subprocess
@@ -262,6 +263,189 @@ class DeclaredTypeTests(unittest.TestCase):
         self.assertIn("testConcurrentRuleApply", runtime_tests)
         self.assertIn("testRuleInspectionPrivacyBoundary", runtime_tests)
 
+    def test_patch_ui_uses_validated_groups_and_real_operation_previews(self):
+        main = (ROOT / "main.m").read_text(encoding="utf-8")
+        patch = (ROOT / "WQPatch.swift").read_text(encoding="utf-8")
+        access = (ROOT / "WQAccess.m").read_text(encoding="utf-8")
+        runtime_tests = (ROOT / "tests" / "WQPatchTests.swift").read_text(encoding="utf-8")
+        self.assertIn("wq_patch_app_group_container_for_identifier", main)
+        self.assertIn("wq_group_id_for_container(path)", main)
+        self.assertIn("wq_grant(path)", main)
+        self.assertIn("wq_container_label(path)", main)
+        self.assertIn("previewPatchWithPath:path", main)
+        self.assertIn("restorePreviewWithPath:path", main)
+        self.assertIn("previewToken:previewToken ?: @\"\"", main)
+        self.assertIn("@objc(applyPatchWithPath:containers:password:previewToken:error:)", patch)
+        self.assertIn("expectedPreviewToken: previewToken", patch)
+        self.assertIn("migrateLegacyPackagesWithError", main)
+        self.assertIn("adoptLegacy3105Transaction", patch)
+        self.assertIn("appGroupMarker", patch)
+        self.assertIn('target[@"classification"] isEqualToString:@"conflict"', main)
+        self.assertIn('_status[@"canRestore"]', main)
+        self.assertIn("allowChangedTargets:allowChangedTargets", main)
+        self.assertIn("allowChangedTargets: allowChangedTargets", patch)
+        self.assertIn("restorePatchWithPath:containers:password:previewToken:allowChangedTargets:error:", patch)
+        self.assertIn("restorePreviewWithPath:containers:password:allowChangedTargets:error:", patch)
+        self.assertIn("currentRestorePreviewReceipt", patch)
+        self.assertIn("expectedCurrentIdentity", patch)
+        self.assertIn("transactionDirectoryIdentity", patch)
+        grant_probe = access[
+            access.index("static BOOL wq_grant_opens"):
+            access.index("static BOOL wq_grant_unchecked", access.index("static BOOL wq_grant_opens"))
+        ]
+        self.assertIn("return NO;", grant_probe)
+        self.assertIn('@"identified"', main)
+        self.assertIn('@"resolved"', main)
+        self.assertIn('@"readable"', main)
+        self.assertIn('@"writable"', main)
+        self.assertIn('@"write_verified"', main)
+        self.assertIn("openat(directoryFD, probeName.fileSystemRepresentation", main)
+        self.assertIn("unlinkat(directoryFD, probeName.fileSystemRepresentation, 0)", main)
+        self.assertIn("(accessError == EACCES || accessError == EPERM)", main)
+        self.assertIn("(writeError == EACCES || writeError == EPERM)", main)
+        self.assertIn("directory_unavailable", main)
+        self.assertIn("read_only", main)
+        self.assertIn("write_denied", main)
+        self.assertIn('"replace_file"', patch)
+        self.assertIn('"new_file"', patch)
+        self.assertIn('"requiresChangedConfirmation"', patch)
+        for test_name in (
+            "testAppGroupPatchTargets",
+            "testBundleIdentifiersResolveSingleAndMultiBundlePackages",
+            "testOriginal3105MigrationPreservesSourcesAndRestores",
+            "testOriginal3105MigrationRejectsInvalidBackup",
+            "testOriginal3105PreparedJournalRecovers",
+            "testLegacyMigrationInterruptionPreservesStagingAndSources",
+            "testLegacyMigrationRecoversAbandonedStagingAndPreservesOriginals",
+            "testApplyPreviewClassifiesDestinations",
+            "testApplyRejectsStalePreview",
+            "testMultiBundleApplyAndRestore",
+            "testRestoreRequiresCompleteDistinctBundleRoots",
+            "testRestorePreviewAllowsModifiedTargetsWithValidBackups",
+            "testRestorePreviewRejectsChangedPatchCreatedFile",
+            "testRestorePreviewRejectsMissingBackups",
+            "testRestoreRejectsStalePreviewAndPreservesChanges",
+            "testRestoreRejectsChangedJournalAfterPreview",
+            "testRestoreRejectsChangedBackupAfterPreview",
+            "testRestoreRechecksTargetsBeforeReplacement",
+            "testRestorePreviewTokenReplayAfterRollbackRejected",
+            "testModifiedRestoreRollbackPreservesCurrentFiles",
+            "testInterruptedModifiedRestoreRecoversSafely",
+            "testFinalReplaceSubstitutionPreservesExternalContent",
+            "testQuarantineDirectorySyncFailureRestoresOriginal",
+            "testQuarantineEntrySubstitutionIsPreserved",
+            "testApplyPreviewTokenRejectsDifferentRootWithIdenticalContent",
+            "testPreviewTokenReuseAfterSuccessRejected",
+            "testForgedOrAlteredPreviewTokenRejected",
+            "testMultiTargetRestorePartialFailurePreservesExternalChange",
+            "testLegacyAdoptionRejectsResurrectionAfterLaterRestore",
+        ):
+            self.assertIn(test_name, runtime_tests)
+
+    def test_apps_repreviews_stale_apply_before_a_single_retry(self):
+        apps = (ROOT / "WQApps.m").read_text(encoding="utf-8")
+        start = apps.index("- (void)presentPatchApplyConfirmationForURL:")
+        end = apps.index("- (void)documentPicker:", start)
+        flow = apps[start:end]
+        preview = flow.index("previewPatchWithPath:url.path")
+        confirmation = flow.index('wq_alert_controller(\n                @"Files to Replace"')
+        apply = flow.index("applyPatchWithPath:url.path")
+        stale = flow.index("error.code == 15")
+        retry = flow.index("staleRetries:staleRetries + 1")
+        self.assertLess(preview, confirmation)
+        self.assertLess(confirmation, apply)
+        self.assertLess(apply, stale)
+        self.assertLess(stale, retry)
+        self.assertIn("staleRetries == 0", flow)
+        self.assertIn('wq_alert_action(@"Cancel"', flow)
+        self.assertIn('wq_alert_action(@"Apply"', flow)
+        self.assertIn("previewToken:previewToken", flow)
+        self.assertIn("Patch Operation Failed", flow)
+        self.assertIn("WQVerbatim(error.localizedDescription ?: @\"Unknown error\")", flow)
+        patch = (ROOT / "WQPatch.swift").read_text(encoding="utf-8")
+        self.assertIn(
+            "@objc(prepareRestorePreviewWithPath:containers:password:allowChangedTargets:error:)",
+            patch,
+        )
+        self.assertIn("try adoptOriginal3105Transaction(project: project, roots: roots)", patch)
+
+    def test_patch_operation_done_action_uses_weak_controller_capture(self):
+        main = (ROOT / "main.m").read_text(encoding="utf-8")
+        start = main.index("- (void)completeSuccess:(BOOL)success detail:(NSString *)detail retryAction:")
+        end = main.index("- (void)completeSuccess:(BOOL)success detail:(NSString *)detail\n", start)
+        flow = main[start:end]
+        self.assertIn("__weak typeof(self) weakSelf = self;", flow)
+        self.assertIn("typeof(self) strongSelf = weakSelf;", flow)
+        self.assertIn("strongSelf->_retryAction = nil;", flow)
+        self.assertNotIn("self->_retryAction", flow)
+
+    def test_apps_restore_requires_preview_confirmation_and_bound_token(self):
+        apps = (ROOT / "WQApps.m").read_text(encoding="utf-8")
+        start = apps.index("- (void)presentPatchRestoreConfirmationForURL:")
+        end = apps.index("- (void)documentPicker:", start)
+        flow = apps[start:end]
+        preview = flow.index("prepareRestorePreviewWithPath:url.path")
+        confirmation = flow.index('wq_alert_controller(\n                @"Restore Patch"')
+        restore = flow.index("restorePatchWithPath:url.path")
+        stale = flow.index("error.code == 15")
+        refresh = flow.index("staleRetries:staleRetries + 1")
+        self.assertLess(preview, confirmation)
+        self.assertLess(confirmation, restore)
+        self.assertLess(restore, stale)
+        self.assertLess(stale, refresh)
+        self.assertIn("previewToken:previewToken", flow)
+        self.assertIn("allowChangedTargets:allowChangedTargets", flow)
+        self.assertIn("staleRetries == 0", flow)
+        self.assertIn('wq_alert_action(@"Cancel"', flow)
+        self.assertIn('@"Restore Anyway"', flow)
+        self.assertIn("Patch Operation Failed", flow)
+
+    def test_apps_restore_resolves_every_bundle_root_before_preview(self):
+        apps = (ROOT / "WQApps.m").read_text(encoding="utf-8")
+        root_check_start = apps.index("static BOOL wq_patch_restore_root_identity(")
+        start = apps.index("static NSDictionary<NSString *, NSString *> *wq_patch_restore_containers(")
+        end = apps.index("- (void)presentPatchApplyConfirmationForURL:", start)
+        root_checks = apps[root_check_start:end]
+        resolver = apps[start:end]
+        self.assertIn("WQAppsSupportBundleIDValid(bundleID)", resolver)
+        self.assertIn("WQAppsSupportIsGroupID(bundleID)", resolver)
+        self.assertIn("wq_grant(path)", root_checks)
+        self.assertIn("O_NOFOLLOW", root_checks)
+        self.assertIn("wq_group_id_for_container(path)", root_checks)
+        self.assertIn("wq_bundle_id_for_container(path)", root_checks)
+        self.assertIn("resolvedIdentity.st_ino != identity.st_ino", resolver)
+        self.assertIn("rootOwners[identityKey]", resolver)
+        self.assertIn("More than one accessible container matches", resolver)
+
+        flow_start = apps.index("- (void)presentPatchRestoreConfirmationForURL:")
+        flow_end = apps.index("- (void)documentPicker:", flow_start)
+        flow = apps[flow_start:flow_end]
+        identifiers = flow.index("bundleIdentifiersForPatchWithPath:url.path")
+        resolve = flow.index("wq_patch_restore_containers(bundleIDs, app, &rootFailure)")
+        preview = flow.index("prepareRestorePreviewWithPath:url.path")
+        restore = flow.index("restorePatchWithPath:url.path")
+        self.assertLess(identifiers, resolve)
+        self.assertLess(resolve, preview)
+        self.assertLess(preview, restore)
+        self.assertIn("containers:containers", flow)
+        self.assertIn("selectedApp.bundleID", resolver)
+        self.assertIn("[bundleIDs containsObject:selectedApp.bundleID]", resolver)
+
+    def test_scan_ui_runner_builds_swift_bridge_and_links_required_frameworks(self):
+        runner = (ROOT / "tests" / "run_scan_ui_tests.sh").read_text(encoding="utf-8")
+        self.assertIn("xcrun --sdk iphonesimulator swiftc", runner)
+        self.assertIn("-import-objc-header WQShortcuts.h", runner)
+        self.assertIn("-emit-objc-header-path \"$OUT/WQFiles-Swift.h\"", runner)
+        self.assertIn("-c WQShortcuts.swift WQPatch.swift WallpaperLabModels.swift SecureZIPArchive.swift", runner)
+        self.assertIn("WallpaperLabService.swift WallpaperInstaller.swift WQWallpaperLabManager.swift", runner)
+        self.assertIn("-include \"$OUT/WQFiles-Swift.h\"", runner)
+        self.assertIn("\"$SWIFT_OBJECT\"", runner)
+        self.assertIn("-framework CryptoKit", runner)
+        self.assertIn("-framework Security", runner)
+        self.assertIn("-weak_framework AppIntents", runner)
+        self.assertIn('[[ -s "$OUT/WQFiles-Swift.h" ]]', runner)
+        self.assertIn('[[ -x "$APP/WQScanUITests" ]]', runner)
+
     def test_wallpaperlab_ui_calls_real_services_with_exclusion(self):
         main = (ROOT / "main.m").read_text(encoding="utf-8")
         for call in (
@@ -489,6 +673,81 @@ class DeclaredTypeTests(unittest.TestCase):
                 if "adbk" in t.get("UTTypeTagSpecification", {}).get("public.filename-extension", [])]
         self.assertEqual(len(adbk), 1)
         self.assertIn("public.zip-archive", adbk[0]["UTTypeConformsTo"])
+
+
+class LocalizationIntegrityTests(unittest.TestCase):
+    # Read-only and deterministic: parses every *.lproj/Localizable.strings
+    # as text. Guards against the lossy-encoding corruption that replaced
+    # accented/CJK characters with "?" in the es and zh-Hans patch strings.
+    ENTRY = re.compile(r'^"((?:[^"\\]|\\.)*)"\s*=\s*"((?:[^"\\]|\\.)*)";$')
+    # (locale directory, key) pairs whose value legitimately ends in "?"
+    # although the English key does not: the German translation of the
+    # "Find My" label is phrased as a question ("Wo ist?").
+    TRAILING_QUESTION_ALLOWLIST = {("de.lproj", "Find My")}
+
+    def _entries(self, path):
+        entries = []
+        for number, line in enumerate(
+            path.read_text(encoding="utf-8").splitlines(), start=1
+        ):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("/*"):
+                continue
+            match = self.ENTRY.match(stripped)
+            self.assertIsNotNone(
+                match, f"{path.parent.name}:{number}: unparseable .strings line: {line!r}"
+            )
+            entries.append((match.group(1), match.group(2)))
+        return entries
+
+    def test_localizable_strings_integrity(self):
+        english = self._entries(ROOT / "en.lproj" / "Localizable.strings")
+        english_keys = [key for key, _ in english]
+        self.assertEqual(
+            len(english_keys), len(set(english_keys)), "en.lproj has duplicate keys"
+        )
+        locale_dirs = sorted(ROOT.glob("*.lproj"))
+        self.assertIn(ROOT / "en.lproj", locale_dirs)
+        for locale_dir in locale_dirs:
+            with self.subTest(locale=locale_dir.name):
+                entries = self._entries(locale_dir / "Localizable.strings")
+                keys = [key for key, _ in entries]
+                self.assertEqual(
+                    len(keys), len(set(keys)), f"{locale_dir.name} has duplicate keys"
+                )
+                self.assertEqual(
+                    set(keys),
+                    set(english_keys),
+                    f"{locale_dir.name} keys differ from en.lproj: "
+                    f"missing={sorted(set(english_keys) - set(keys))[:5]} "
+                    f"extra={sorted(set(keys) - set(english_keys))[:5]}",
+                )
+                for key, value in entries:
+                    self.assertFalse(
+                        "?" in value and not value.strip("? \t"),
+                        f"{locale_dir.name}: value for {key!r} is only '?' "
+                        "(lossy encoding corruption)",
+                    )
+                    self.assertNotIn(
+                        "??",
+                        value,
+                        f"{locale_dir.name}: value for {key!r} contains a run of '?' "
+                        "(lossy encoding corruption)",
+                    )
+                    self.assertIsNone(
+                        re.search(r"[^\W\d_]\?[^\W\d_]", value, re.UNICODE),
+                        f"{locale_dir.name}: value for {key!r} has '?' embedded "
+                        f"inside a word: {value!r}",
+                    )
+                    if (
+                        value.rstrip().endswith("?")
+                        and not key.rstrip().endswith("?")
+                        and (locale_dir.name, key) not in self.TRAILING_QUESTION_ALLOWLIST
+                    ):
+                        self.fail(
+                            f"{locale_dir.name}: value for {key!r} ends in '?' "
+                            f"the key does not have: {value!r}"
+                        )
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Apple build-tool fixtures require macOS")

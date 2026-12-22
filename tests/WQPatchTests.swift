@@ -122,6 +122,8 @@ private struct TestJournalRecord: Codable {
     let replacementDigest: Data
     var recoveryFile: String?
     var recoveryMode: UInt16?
+    var recoveryDigest: Data? = nil
+    var recoveryExisted: Bool? = nil
 }
 
 private struct TestJournalTarget: Codable {
@@ -198,6 +200,41 @@ private struct LegacyJournal: Codable {
     let createdDirectories: [String]
     var recoveryDirectoryName: String?
     var restoreAttempts: [TestRestoreAttempt]?
+}
+
+private enum Test3105JournalStatus: String, Codable {
+    case prepared
+    case applied
+    case rolledBack
+    case restored
+}
+
+private struct Test3105JournalRecord: Codable {
+    let ruleID: UUID
+    let bundleID: String
+    let relativePath: String
+    let containerFingerprint: Data
+    let originalExisted: Bool
+    let backupFilename: String?
+    let originalDigest: Data?
+    let replacementDigest: Data
+    let appliedFilename: String?
+}
+
+private struct Test3105DirectoryRecord: Codable {
+    let bundleID: String
+    let relativePath: String
+    let containerFingerprint: Data
+}
+
+private struct Test3105Journal: Codable {
+    let schemaVersion: Int
+    let transactionID: UUID
+    let projectID: UUID
+    let createdAt: Date
+    var status: Test3105JournalStatus
+    let records: [Test3105JournalRecord]
+    let createdDirectories: [Test3105DirectoryRecord]?
 }
 
 private struct LegacyProject: Codable {
@@ -278,7 +315,28 @@ private enum WQPatchTests {
             )
             return
         }
+        if CommandLine.arguments.count == 6,
+           CommandLine.arguments[1] == "--crash-after-legacy-migration-journal-write" {
+            try crashAfterLegacyMigrationJournalWrite(
+                packageURL: URL(fileURLWithPath: CommandLine.arguments[2]),
+                containerRoot: URL(fileURLWithPath: CommandLine.arguments[3], isDirectory: true),
+                legacyBackupRoot: URL(fileURLWithPath: CommandLine.arguments[4], isDirectory: true),
+                backupRoot: URL(fileURLWithPath: CommandLine.arguments[5], isDirectory: true)
+            )
+            return
+        }
+        if CommandLine.arguments.count == 6,
+           CommandLine.arguments[1] == "--crash-during-modified-restore" {
+            try crashDuringModifiedRestore(
+                projectID: UUID(uuidString: CommandLine.arguments[2])!,
+                containerRoot: URL(fileURLWithPath: CommandLine.arguments[3], isDirectory: true),
+                backupRoot: URL(fileURLWithPath: CommandLine.arguments[4], isDirectory: true),
+                previewToken: CommandLine.arguments[5]
+            )
+            return
+        }
         try runTest("testPackageRoundTrips", testPackageRoundTrips)
+        try runTest("testBundleIdentifiersResolveSingleAndMultiBundlePackages", testBundleIdentifiersResolveSingleAndMultiBundlePackages)
         try runTest("testWorkspaceSeededPatchCreation", testWorkspaceSeededPatchCreation)
         try runTest("testLegacySchemaRoundTrips", testLegacySchemaRoundTrips)
         try runTest("testLegacyProjectFields", testLegacyProjectFields)
@@ -287,8 +345,13 @@ private enum WQPatchTests {
         try runTest("testImportExportAndCorruption", testImportExportAndCorruption)
         try runTest("testWorkspaceSynchronization", testWorkspaceSynchronization)
         try runTest("testPathValidationAndSymlinks", testPathValidationAndSymlinks)
+        try runTest("testAppGroupPatchTargets", testAppGroupPatchTargets)
+        try runTest("testApplyPreviewClassifiesDestinations", testApplyPreviewClassifiesDestinations)
+        try runTest("testApplyPreviewDoesNotCreatePersistentState", testApplyPreviewDoesNotCreatePersistentState)
+        try runTest("testApplyRejectsStalePreview", testApplyRejectsStalePreview)
         try runTest("testDuplicateTargets", testDuplicateTargets)
         try runTest("testMultiBundleApplyAndRestore", testMultiBundleApplyAndRestore)
+        try runTest("testRestoreRequiresCompleteDistinctBundleRoots", testRestoreRequiresCompleteDistinctBundleRoots)
         try runTest("testSchemaTwoJournalRestore", testSchemaTwoJournalRestore)
         try runTest("testSchemaThreeJournalRestore", testSchemaThreeJournalRestore)
         try runTest("testSchemaFourJournalRestore", testSchemaFourJournalRestore)
@@ -296,6 +359,14 @@ private enum WQPatchTests {
         try runTest("testMultiBundlePermissionsPreflight", testMultiBundlePermissionsPreflight)
         try runTest("testMultiBundleRollbackAndFingerprintValidation", testMultiBundleRollbackAndFingerprintValidation)
         try runTest("testLegacyJournalRestore", testLegacyJournalRestore)
+        try runTest("testOriginal3105MigrationPreservesSourcesAndRestores", testOriginal3105MigrationPreservesSourcesAndRestores)
+        try runTest("testLegacyRestorePreviewIsReadOnly", testLegacyRestorePreviewIsReadOnly)
+        try runTest("testLegacyAdoptionRequiresFreshRestorePreview", testLegacyAdoptionRequiresFreshRestorePreview)
+        try runTest("testLegacyRestorePreviewRejectsConcurrentMutation", testLegacyRestorePreviewRejectsConcurrentMutation)
+        try runTest("testOriginal3105MigrationRejectsInvalidBackup", testOriginal3105MigrationRejectsInvalidBackup)
+        try runTest("testOriginal3105PreparedJournalRecovers", testOriginal3105PreparedJournalRecovers)
+        try runTest("testLegacyMigrationInterruptionPreservesStagingAndSources", testLegacyMigrationInterruptionPreservesStagingAndSources)
+        try runTest("testLegacyMigrationRecoversAbandonedStagingAndPreservesOriginals", testLegacyMigrationRecoversAbandonedStagingAndPreservesOriginals)
         try runTest("testConcurrentMultiBundleApply", testConcurrentMultiBundleApply)
         try runTest("testMultiBundleInterruptedApplyRecovery", testMultiBundleInterruptedApplyRecovery)
         try runTest("testApplyTwiceAndRestore", testApplyTwiceAndRestore)
@@ -305,6 +376,34 @@ private enum WQPatchTests {
         try runTest("testConcurrentRuleApply", testConcurrentRuleApply)
         try runTest("testRuleInspectionPrivacyBoundary", testRuleInspectionPrivacyBoundary)
         try runTest("testInstallationStatusInspection", testInstallationStatusInspection)
+        try runTest("testRestorePreviewAllowsModifiedTargetsWithValidBackups", testRestorePreviewAllowsModifiedTargetsWithValidBackups)
+        try runTest("testRestorePreviewRejectsChangedPatchCreatedFile", testRestorePreviewRejectsChangedPatchCreatedFile)
+        try runTest("testRestorePreviewRejectsMissingBackups", testRestorePreviewRejectsMissingBackups)
+        try runTest("testRestorePreviewDoesNotCreateMissingRoots", testRestorePreviewDoesNotCreateMissingRoots)
+        try runTest("testRestorePreviewDoesNotCreateMissingLock", testRestorePreviewDoesNotCreateMissingLock)
+        try runTest("testRestoreRejectsStalePreviewAndPreservesChanges", testRestoreRejectsStalePreviewAndPreservesChanges)
+        try runTest("testRestoreRejectsChangedJournalAfterPreview", testRestoreRejectsChangedJournalAfterPreview)
+        try runTest("testRestoreRejectsChangedBackupAfterPreview", testRestoreRejectsChangedBackupAfterPreview)
+        try runTest("testRestoreRechecksTargetsBeforeReplacement", testRestoreRechecksTargetsBeforeReplacement)
+        try runTest("testRestorePreviewTokenReplayAfterRollbackRejected", testRestorePreviewTokenReplayAfterRollbackRejected)
+        try runTest("testModifiedRestoreRollbackPreservesCurrentFiles", testModifiedRestoreRollbackPreservesCurrentFiles)
+        try runTest("testInterruptedModifiedRestoreRecoversSafely", testInterruptedModifiedRestoreRecoversSafely)
+        try runTest("testFinalReplaceSubstitutionPreservesExternalContent", testFinalReplaceSubstitutionPreservesExternalContent)
+        try runTest("testQuarantineDirectorySyncFailureRestoresOriginal", testQuarantineDirectorySyncFailureRestoresOriginal)
+        try runTest(
+            "testQuarantineSyncFailurePreservesChangedOriginal",
+            testQuarantineSyncFailurePreservesChangedOriginal
+        )
+        try runTest("testDirectorySyncEINVALFailsClosed", testDirectorySyncEINVALFailsClosed)
+        try runTest("testQuarantineEntrySubstitutionIsPreserved", testQuarantineEntrySubstitutionIsPreserved)
+        try runTest("testQuarantineInPlaceMutationIsPreserved", testQuarantineInPlaceMutationIsPreserved)
+        try runTest("testDirectoryRenameSourceSubstitutionPreservesBothDirectories", testDirectoryRenameSourceSubstitutionPreservesBothDirectories)
+        try runTest("testDirectoryRenameFsyncFailurePreservesPublishedDirectory", testDirectoryRenameFsyncFailurePreservesPublishedDirectory)
+        try runTest("testApplyPreviewTokenRejectsDifferentRootWithIdenticalContent", testApplyPreviewTokenRejectsDifferentRootWithIdenticalContent)
+        try runTest("testPreviewTokenReuseAfterSuccessRejected", testPreviewTokenReuseAfterSuccessRejected)
+        try runTest("testForgedOrAlteredPreviewTokenRejected", testForgedOrAlteredPreviewTokenRejected)
+        try runTest("testMultiTargetRestorePartialFailurePreservesExternalChange", testMultiTargetRestorePartialFailurePreservesExternalChange)
+        try runTest("testLegacyAdoptionRejectsResurrectionAfterLaterRestore", testLegacyAdoptionRejectsResurrectionAfterLaterRestore)
         try runTest("testValidatedJournalInspection", testValidatedJournalInspection)
         try runTest("testNewDirectoriesAreRemovedOnRestore", testNewDirectoriesAreRemovedOnRestore)
         try runTest("testDirectoriesOnlyApplyRestoreAndInspect", testDirectoriesOnlyApplyRestoreAndInspect)
@@ -372,6 +471,38 @@ private enum WQPatchTests {
         let package = try WQPatchCodec.encode(project: project, password: nil)
         let decoded = try WQPatchCodec.decode(package)
         try check(decoded == project, "public package round trip preserves project metadata and content")
+    }
+
+    private static func testBundleIdentifiersResolveSingleAndMultiBundlePackages() throws {
+        try withTemporaryDirectory { directory in
+            let cases: [([String], WQPatchProject)] = [
+                ([bundleID], makeProject(name: "Single target", rules: [
+                    makeRule(path: "Documents/single.bin", replacement: Data("single".utf8))
+                ])),
+                (
+                    ["com.example.bundle.first", "com.example.bundle.second"],
+                    makeMultiBundleProject(
+                        name: "Multiple targets",
+                        bundleIDs: ["com.example.bundle.first", "com.example.bundle.second"]
+                    )
+                )
+            ]
+            for (index, testCase) in cases.enumerated() {
+                let packageURL = directory.appendingPathComponent("target-\(index).3105")
+                try WQPatchCodec.encode(project: testCase.1, password: nil).write(to: packageURL)
+                var error: NSError?
+                let resolved = WQPatchManager.bundleIdentifiers(
+                    path: packageURL.path,
+                    password: "",
+                    error: &error
+                )
+                try check(error == nil, "Bundle ID inspection succeeds for case \(index)")
+                try check(
+                    resolved == testCase.0,
+                    "package inspection returns the complete, unique Bundle ID set for case \(index)"
+                )
+            }
+        }
     }
 
     private static func testWorkspaceSeededPatchCreation() throws {
@@ -1139,6 +1270,73 @@ private enum WQPatchTests {
         }
     }
 
+    private static func testRestoreRequiresCompleteDistinctBundleRoots() throws {
+        try withTemporaryDirectory { directory in
+            let bundleIDs = ["com.example.restore.first", "com.example.restore.second"]
+            let project = makeMultiBundleProject(name: "Complete Restore roots", bundleIDs: bundleIDs)
+            let roots = Dictionary(uniqueKeysWithValues: bundleIDs.enumerated().map { index, bundleID in
+                (bundleID, directory.appendingPathComponent("container-\(index)", isDirectory: true))
+            })
+            for (index, bundleID) in bundleIDs.enumerated() {
+                let target = roots[bundleID]!.appendingPathComponent("Documents/state.bin")
+                try FileManager.default.createDirectory(
+                    at: target.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try Data("original-\(index)".utf8).write(to: target)
+            }
+            let backups = directory.appendingPathComponent("backups", isDirectory: true)
+            _ = try WQPatchTransaction.apply(
+                project: project,
+                containerRoots: roots,
+                backupRoot: backups
+            )
+
+            try expectFailure("Restore refuses a missing Bundle ID root rather than restoring partially") {
+                _ = try WQPatchTransaction.restorePreview(
+                    project: project,
+                    containerRoots: [bundleIDs[0]: roots[bundleIDs[0]]!],
+                    backupRoots: [backups],
+                    allowChangedTargets: false
+                )
+            }
+            try expectFailure("Restore refuses two Bundle IDs that alias one root") {
+                _ = try WQPatchTransaction.restorePreview(
+                    project: project,
+                    containerRoots: [
+                        bundleIDs[0]: roots[bundleIDs[0]]!,
+                        bundleIDs[1]: roots[bundleIDs[0]]!
+                    ],
+                    backupRoots: [backups],
+                    allowChangedTargets: false
+                )
+            }
+
+            let preview = try WQPatchTransaction.restorePreview(
+                project: project,
+                containerRoots: roots,
+                backupRoots: [backups],
+                allowChangedTargets: false
+            )
+            try check(preview["canRestore"] as? Bool == true,
+                      "Restore preview succeeds when every distinct bundle root is provided")
+            try WQPatchTransaction.restore(
+                projectID: project.id,
+                containerRoots: roots,
+                backupRoot: backups,
+                previewToken: preview["previewToken"] as? String,
+                allowChangedTargets: false
+            )
+            for (index, bundleID) in bundleIDs.enumerated() {
+                let restored = try Data(
+                    contentsOf: roots[bundleID]!.appendingPathComponent("Documents/state.bin")
+                )
+                try check(restored == Data("original-\(index)".utf8),
+                          "complete multi-bundle Restore restores target \(index)")
+            }
+        }
+    }
+
     private static func testSchemaTwoJournalRestore() throws {
         try withTemporaryDirectory { directory in
             let bundleIDs = ["com.example.schema2.first", "com.example.schema2.second"]
@@ -1664,6 +1862,557 @@ private enum WQPatchTests {
                 "legacy single-bundle journal restores its original file"
             )
         }
+    }
+
+    private static func testOriginal3105MigrationPreservesSourcesAndRestores() throws {
+        try withTemporaryDirectory { directory in
+            let project = makeProject(name: "Original 3105", rules: [
+                makeRule(path: "Documents/legacy.bin", replacement: Data("legacy-patched".utf8))
+            ])
+            let fixture = try makeOriginal3105Fixture(project: project, in: directory)
+            let packageRoot = directory.appendingPathComponent("Documents/Patches", isDirectory: true)
+            let migratedPackages = try WQPatchPackageStore.migrateLegacyPackages(
+                from: fixture.patchRoot,
+                to: packageRoot
+            )
+            try check(migratedPackages.count == 1, "original 3105 package is copied to the current library")
+            try check(
+                try Data(contentsOf: fixture.patchRoot.appendingPathComponent("legacy.3105")) == fixture.packageData,
+                "package migration leaves the original package bytes untouched"
+            )
+            try check(
+                try Data(contentsOf: migratedPackages[0]) == fixture.packageData,
+                "migrated package is byte-identical to the original"
+            )
+
+            let currentBackups = directory.appendingPathComponent("WQBackups", isDirectory: true)
+            let adopted = try WQPatchTransaction.adoptLegacy3105Transaction(
+                project: project,
+                containerRoots: [bundleID: fixture.containerRoot],
+                legacyBackupRoot: fixture.legacyBackupRoot,
+                backupRoot: currentBackups
+            )
+            try check(adopted, "valid schema-2 original journal is adopted")
+            let preview = try WQPatchTransaction.restorePreview(
+                project: project,
+                containerRoots: [bundleID: fixture.containerRoot],
+                backupRoots: [currentBackups]
+            )
+            try check(preview["canRestore"] as? Bool == true, "adopted original transaction can be restored")
+            try WQPatchTransaction.restore(
+                projectID: project.id,
+                containerRoot: fixture.containerRoot,
+                backupRoot: currentBackups
+            )
+            try check(
+                try Data(contentsOf: fixture.target) == fixture.originalData,
+                "restoration uses the copied verified original backup"
+            )
+            try check(
+                try Data(contentsOf: fixture.originalJournalURL) == fixture.journalData
+                    && Data(contentsOf: fixture.originalBackupURL) == fixture.originalData,
+                "restore leaves the original journal and backup unchanged"
+            )
+        }
+    }
+
+    private static func testLegacyRestorePreviewIsReadOnly() throws {
+        try withTemporaryDirectory { directory in
+            let project = makeProject(name: "Read-only legacy preview", rules: [
+                makeRule(path: "Documents/legacy.bin", replacement: Data("legacy-patched".utf8))
+            ])
+            let fixture = try makeOriginal3105Fixture(project: project, in: directory)
+            let currentBackups = directory.appendingPathComponent("WQBackups", isDirectory: true)
+            let keyStore = TestJournalKeyStore()
+            WQPatchTransaction.setTestJournalKeyStore(keyStore)
+            defer { WQPatchTransaction.setTestJournalKeyStore(nil) }
+
+            let roots = [fixture.containerRoot, fixture.legacyBackupRoot, currentBackups]
+            let before = try filesystemInventory(roots: roots)
+            let preview = try WQPatchTransaction.restorePreview(
+                project: project,
+                containerRoots: [bundleID: fixture.containerRoot],
+                backupRoots: [currentBackups],
+                legacyBackupRoots: [fixture.legacyBackupRoot]
+            )
+            let after = try filesystemInventory(roots: roots)
+
+            try check(preview["requiresLegacyAdoption"] as? Bool == true,
+                      "legacy Restore preview identifies the required adoption step")
+            try check(preview["canRestore"] as? Bool == false,
+                      "legacy preview does not authorize Restore")
+            try check((preview["legacyAdoptionToken"] as? String)?.isEmpty == false,
+                      "adoptable legacy preview issues a distinct consent token")
+            try check(before == after, "legacy preview leaves complete filesystem inventories unchanged")
+            try check(!FileManager.default.fileExists(atPath: currentBackups.path),
+                      "preview does not create the current backup root")
+            try check(keyStore.counts.creates == 0,
+                      "preview does not create the persistent journal integrity key")
+            try check(try Data(contentsOf: fixture.originalJournalURL) == fixture.journalData
+                          && Data(contentsOf: fixture.originalBackupURL) == fixture.originalData
+                          && Data(contentsOf: fixture.target) == Data("legacy-patched".utf8),
+                      "preview preserves original journal, backup, and installed target bytes")
+        }
+    }
+
+    private static func testLegacyAdoptionRequiresFreshRestorePreview() throws {
+        try withTemporaryDirectory { directory in
+            let project = makeProject(name: "Two-step legacy Restore", rules: [
+                makeRule(path: "Documents/legacy.bin", replacement: Data("legacy-patched".utf8))
+            ])
+            let fixture = try makeOriginal3105Fixture(project: project, in: directory)
+            let currentBackups = directory.appendingPathComponent("WQBackups", isDirectory: true)
+            let keyStore = TestJournalKeyStore()
+            WQPatchTransaction.setTestJournalKeyStore(keyStore)
+            defer { WQPatchTransaction.setTestJournalKeyStore(nil) }
+
+            let legacyPreview = try WQPatchTransaction.restorePreview(
+                project: project,
+                containerRoots: [bundleID: fixture.containerRoot],
+                backupRoots: [currentBackups],
+                legacyBackupRoots: [fixture.legacyBackupRoot]
+            )
+            guard let adoptionToken = legacyPreview["legacyAdoptionToken"] as? String else {
+                throw TestFailure.assertion("legacy adoption requires a preview-bound token")
+            }
+            try check(
+                try WQPatchTransaction.adoptLegacy3105Transaction(
+                    project: project,
+                    containerRoots: [bundleID: fixture.containerRoot],
+                    legacyBackupRoot: fixture.legacyBackupRoot,
+                    backupRoot: currentBackups,
+                    expectedLegacyPreviewToken: adoptionToken
+                ),
+                "explicit preview-bound consent adopts the transaction"
+            )
+            try check(
+                try Data(contentsOf: fixture.target) == Data("legacy-patched".utf8),
+                "adoption does not restore or otherwise modify the installed target"
+            )
+            try check(
+                try Data(contentsOf: fixture.originalJournalURL) == fixture.journalData
+                    && Data(contentsOf: fixture.originalBackupURL) == fixture.originalData,
+                "adoption preserves the original 3105 journal and backup"
+            )
+
+            let freshPreview = try WQPatchTransaction.restorePreview(
+                project: project,
+                containerRoots: [bundleID: fixture.containerRoot],
+                backupRoots: [currentBackups]
+            )
+            guard freshPreview["canRestore"] as? Bool == true,
+                  let restoreToken = freshPreview["previewToken"] as? String else {
+                throw TestFailure.assertion("adoption is followed by a separate modern Restore preview")
+            }
+            try check(restoreToken != adoptionToken,
+                      "legacy adoption consent and Restore authorization use distinct tokens")
+            try expectFailure("legacy adoption token cannot authorize Restore") {
+                try WQPatchTransaction.restore(
+                    projectID: project.id,
+                    containerRoots: [bundleID: fixture.containerRoot],
+                    backupRoot: currentBackups,
+                    previewToken: adoptionToken
+                )
+            }
+            try check(
+                try Data(contentsOf: fixture.target) == Data("legacy-patched".utf8),
+                "rejecting the legacy token leaves the target unchanged"
+            )
+            try WQPatchTransaction.restore(
+                projectID: project.id,
+                containerRoots: [bundleID: fixture.containerRoot],
+                backupRoot: currentBackups,
+                previewToken: restoreToken
+            )
+            try check(
+                try Data(contentsOf: fixture.target) == fixture.originalData,
+                "only the fresh Restore token restores the verified original"
+            )
+            let afterRestorePreview = try WQPatchTransaction.restorePreview(
+                project: project,
+                containerRoots: [bundleID: fixture.containerRoot],
+                backupRoots: [currentBackups],
+                legacyBackupRoots: [fixture.legacyBackupRoot]
+            )
+            try check(afterRestorePreview["state"] as? String == "restored"
+                          && afterRestorePreview["requiresLegacyAdoption"] as? Bool != true,
+                      "preserved legacy source data is not resurrected after modern Restore")
+            try check(
+                try Data(contentsOf: fixture.originalJournalURL) == fixture.journalData
+                    && Data(contentsOf: fixture.originalBackupURL) == fixture.originalData,
+                "Restore continues to preserve original legacy data"
+            )
+        }
+    }
+
+    private static func testLegacyRestorePreviewRejectsConcurrentMutation() throws {
+        try withTemporaryDirectory { directory in
+            let project = makeProject(name: "Concurrent legacy preview", rules: [
+                makeRule(path: "Documents/legacy.bin", replacement: Data("legacy-patched".utf8))
+            ])
+            let fixture = try makeOriginal3105Fixture(project: project, in: directory)
+            let currentBackups = directory.appendingPathComponent("WQBackups", isDirectory: true)
+            var mutated = false
+            defer {
+#if WQPATCH_TESTING
+                WQPatchTransaction.testAfterLegacyPreviewFirstRead = nil
+#endif
+            }
+#if WQPATCH_TESTING
+            WQPatchTransaction.testAfterLegacyPreviewFirstRead = {
+                guard var journal = try? PropertyListDecoder().decode(
+                    Test3105Journal.self,
+                    from: fixture.journalData
+                ) else { return }
+                journal.status = .restored
+                let encoder = PropertyListEncoder()
+                encoder.outputFormat = .binary
+                guard let updated = try? encoder.encode(journal) else { return }
+                mutated = (try? updated.write(to: fixture.originalJournalURL, options: .atomic)) != nil
+            }
+#endif
+            try expectFailure("journal change between legacy preview reads rejects the preview") {
+                _ = try WQPatchTransaction.restorePreview(
+                    project: project,
+                    containerRoots: [bundleID: fixture.containerRoot],
+                    backupRoots: [currentBackups],
+                    legacyBackupRoots: [fixture.legacyBackupRoot]
+                )
+            }
+            try check(mutated, "the legacy journal changed between the two read passes")
+            try check(!FileManager.default.fileExists(atPath: currentBackups.path),
+                      "inconsistent preview does not create current transaction state")
+            try check(
+                try Data(contentsOf: fixture.target) == Data("legacy-patched".utf8)
+                    && Data(contentsOf: fixture.originalBackupURL) == fixture.originalData,
+                "rejecting concurrent journal mutation preserves the installed file and original backup")
+        }
+        try withTemporaryDirectory { directory in
+            let project = makeProject(name: "Concurrent legacy backup preview", rules: [
+                makeRule(path: "Documents/legacy.bin", replacement: Data("legacy-patched".utf8))
+            ])
+            let fixture = try makeOriginal3105Fixture(project: project, in: directory)
+            let currentBackups = directory.appendingPathComponent("WQBackups", isDirectory: true)
+            let changedBackup = Data("backup changed during preview".utf8)
+            var mutated = false
+            defer {
+#if WQPATCH_TESTING
+                WQPatchTransaction.testAfterLegacyPreviewFirstRead = nil
+#endif
+            }
+#if WQPATCH_TESTING
+            WQPatchTransaction.testAfterLegacyPreviewFirstRead = {
+                mutated = (try? changedBackup.write(
+                    to: fixture.originalBackupURL,
+                    options: .atomic
+                )) != nil
+            }
+#endif
+            try expectFailure("backup change between legacy preview reads rejects the preview") {
+                _ = try WQPatchTransaction.restorePreview(
+                    project: project,
+                    containerRoots: [bundleID: fixture.containerRoot],
+                    backupRoots: [currentBackups],
+                    legacyBackupRoots: [fixture.legacyBackupRoot]
+                )
+            }
+            try check(mutated, "the original backup changed between the two read passes")
+            try check(!FileManager.default.fileExists(atPath: currentBackups.path),
+                      "inconsistent backup preview creates no current transaction state")
+            try check(
+                try Data(contentsOf: fixture.target) == Data("legacy-patched".utf8)
+                    && Data(contentsOf: fixture.originalBackupURL) == changedBackup,
+                "rejecting concurrent backup mutation preserves destination and changed source bytes")
+        }
+    }
+
+    private static func testOriginal3105MigrationRejectsInvalidBackup() throws {
+        try withTemporaryDirectory { directory in
+            let project = makeProject(name: "Invalid Original Backup", rules: [
+                makeRule(path: "Documents/legacy.bin", replacement: Data("legacy-patched".utf8))
+            ])
+            let fixture = try makeOriginal3105Fixture(
+                project: project,
+                in: directory,
+                corruptOriginalBackup: true
+            )
+            let currentBackups = directory.appendingPathComponent("WQBackups", isDirectory: true)
+            try expectFailure("invalid original backup digest prevents transaction adoption") {
+                _ = try WQPatchTransaction.adoptLegacy3105Transaction(
+                    project: project,
+                    containerRoots: [bundleID: fixture.containerRoot],
+                    legacyBackupRoot: fixture.legacyBackupRoot,
+                    backupRoot: currentBackups
+                )
+            }
+            try check(
+                try Data(contentsOf: fixture.target) == Data("legacy-patched".utf8),
+                "invalid backup does not modify the installed target"
+            )
+            try check(
+                try Data(contentsOf: fixture.originalJournalURL) == fixture.journalData
+                    && Data(contentsOf: fixture.originalBackupURL) == Data("corrupt-backup".utf8),
+                "invalid original journal and backup remain untouched"
+            )
+            try check(
+                !FileManager.default.fileExists(atPath: currentBackups.path),
+                "invalid transaction does not create an adoptable WQ backup"
+            )
+        }
+    }
+
+    private static func testOriginal3105PreparedJournalRecovers() throws {
+        try withTemporaryDirectory { directory in
+            let project = makeProject(name: "Prepared Original 3105", rules: [
+                makeRule(path: "Documents/legacy.bin", replacement: Data("legacy-patched".utf8))
+            ])
+            let fixture = try makeOriginal3105Fixture(
+                project: project,
+                in: directory,
+                status: .prepared
+            )
+            let currentBackups = directory.appendingPathComponent("WQBackups", isDirectory: true)
+            try check(
+                try WQPatchTransaction.adoptLegacy3105Transaction(
+                    project: project,
+                    containerRoots: [bundleID: fixture.containerRoot],
+                    legacyBackupRoot: fixture.legacyBackupRoot,
+                    backupRoot: currentBackups
+                ),
+                "prepared original journal is adopted for safe recovery"
+            )
+            let preview = try WQPatchTransaction.restorePreview(
+                project: project,
+                containerRoots: [bundleID: fixture.containerRoot],
+                backupRoots: [currentBackups]
+            )
+            try check(preview["canRestore"] as? Bool == true, "prepared transaction offers recovery")
+            try WQPatchTransaction.restore(
+                projectID: project.id,
+                containerRoot: fixture.containerRoot,
+                backupRoot: currentBackups
+            )
+            try check(
+                try Data(contentsOf: fixture.target) == fixture.originalData,
+                "prepared transaction recovery restores only the validated original backup"
+            )
+        }
+    }
+
+    private static func testLegacyMigrationInterruptionPreservesStagingAndSources() throws {
+        try withTemporaryDirectory { directory in
+            let project = makeProject(name: "Interrupted legacy migration", rules: [
+                makeRule(path: "Documents/legacy.bin", replacement: Data("legacy-patched".utf8))
+            ])
+            let fixture = try makeOriginal3105Fixture(project: project, in: directory)
+            let currentBackups = directory.appendingPathComponent("WQBackups", isDirectory: true)
+            let child = Process()
+            child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+            child.arguments = [
+                "--crash-after-legacy-migration-journal-write",
+                fixture.patchRoot.appendingPathComponent("legacy.3105").path,
+                fixture.containerRoot.path,
+                fixture.legacyBackupRoot.path,
+                currentBackups.path
+            ]
+            try child.run()
+            child.waitUntilExit()
+
+            try check(
+                child.terminationReason == .exit && child.terminationStatus == 93,
+                "child exits after the staging journal is durably written"
+            )
+            let projectDirectory = currentBackups.appendingPathComponent(
+                project.id.uuidString,
+                isDirectory: true
+            )
+            let staging = try FileManager.default.contentsOfDirectory(
+                at: projectDirectory,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: []
+            ).filter { $0.lastPathComponent.hasPrefix(".legacy-migration-") }
+            try check(staging.count == 1, "interrupted migration leaves one recoverable staging directory")
+            try check(
+                try Data(contentsOf: staging[0].appendingPathComponent("journal.plist")).count > 0,
+                "abandoned staging retains its signed journal"
+            )
+            try check(
+                try Data(contentsOf: fixture.originalJournalURL) == fixture.journalData
+                    && Data(contentsOf: fixture.originalBackupURL) == fixture.originalData
+                    && Data(contentsOf: fixture.patchRoot.appendingPathComponent("legacy.3105"))
+                        == fixture.packageData,
+                "interruption leaves original 3105 journal, backup, and package unchanged"
+            )
+        }
+    }
+
+    private static func testLegacyMigrationRecoversAbandonedStagingAndPreservesOriginals() throws {
+        try withTemporaryDirectory { directory in
+            let project = makeProject(name: "Recover legacy staging", rules: [
+                makeRule(path: "Documents/legacy.bin", replacement: Data("legacy-patched".utf8))
+            ])
+            let fixture = try makeOriginal3105Fixture(project: project, in: directory)
+            let currentBackups = directory.appendingPathComponent("WQBackups", isDirectory: true)
+            let child = Process()
+            child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+            child.arguments = [
+                "--crash-after-legacy-migration-journal-write",
+                fixture.patchRoot.appendingPathComponent("legacy.3105").path,
+                fixture.containerRoot.path,
+                fixture.legacyBackupRoot.path,
+                currentBackups.path
+            ]
+            try child.run()
+            child.waitUntilExit()
+            try check(
+                child.terminationReason == .exit && child.terminationStatus == 93,
+                "fixture process stops with a complete abandoned staging transaction"
+            )
+
+            try check(
+                try WQPatchTransaction.adoptLegacy3105Transaction(
+                    project: project,
+                    containerRoots: [bundleID: fixture.containerRoot],
+                    legacyBackupRoot: fixture.legacyBackupRoot,
+                    backupRoot: currentBackups
+                ),
+                "validated staging is adopted rather than rebuilt or discarded"
+            )
+            let legacyJournal = try PropertyListDecoder().decode(
+                Test3105Journal.self,
+                from: Data(contentsOf: fixture.originalJournalURL)
+            )
+            let transactionDirectory = currentBackups
+                .appendingPathComponent(project.id.uuidString, isDirectory: true)
+                .appendingPathComponent(legacyJournal.transactionID.uuidString, isDirectory: true)
+            let journalURL = transactionDirectory.appendingPathComponent("journal.plist")
+            let backupURL = transactionDirectory.appendingPathComponent("original-0.bin")
+            try check(
+                try Data(contentsOf: backupURL) == fixture.originalData,
+                "recovered WQ backup is byte-identical to the verified original backup"
+            )
+            try check(
+                try FileManager.default.contentsOfDirectory(
+                    at: transactionDirectory.deletingLastPathComponent(),
+                    includingPropertiesForKeys: nil,
+                    options: []
+                ).allSatisfy { !$0.lastPathComponent.hasPrefix(".legacy-migration-") },
+                "successful recovery leaves no duplicate abandoned staging entry"
+            )
+            let preview = try WQPatchTransaction.restorePreview(
+                project: project,
+                containerRoots: [bundleID: fixture.containerRoot],
+                backupRoots: [currentBackups]
+            )
+            guard let token = preview["previewToken"] as? String else {
+                throw TestFailure.assertion("recovered migration produces a valid Restore preview")
+            }
+            try WQPatchTransaction.restore(
+                projectID: project.id,
+                containerRoot: fixture.containerRoot,
+                backupRoot: currentBackups,
+                previewToken: token
+            )
+            try check(
+                try Data(contentsOf: fixture.target) == fixture.originalData,
+                "Restore from the recovered transaction uses the verified migrated backup"
+            )
+            try check(
+                try Data(contentsOf: fixture.originalJournalURL) == fixture.journalData
+                    && Data(contentsOf: fixture.originalBackupURL) == fixture.originalData
+                    && Data(contentsOf: fixture.patchRoot.appendingPathComponent("legacy.3105"))
+                        == fixture.packageData
+                    && Data(contentsOf: journalURL).count > 0,
+                "recovery and Restore preserve all original 3105 data"
+            )
+        }
+    }
+
+    private static func makeOriginal3105Fixture(
+        project: WQPatchProject,
+        in directory: URL,
+        corruptOriginalBackup: Bool = false,
+        status: Test3105JournalStatus = .applied
+    ) throws -> (
+        containerRoot: URL,
+        patchRoot: URL,
+        legacyBackupRoot: URL,
+        target: URL,
+        originalJournalURL: URL,
+        originalBackupURL: URL,
+        journalData: Data,
+        originalData: Data,
+        packageData: Data
+    ) {
+        guard let rule = project.rules.first, project.rules.count == 1 else {
+            throw TestFailure.assertion("fixture requires exactly one rule")
+        }
+        let containerRoot = directory.appendingPathComponent("container", isDirectory: true)
+        let target = containerRoot.appendingPathComponent(rule.relativePath)
+        try FileManager.default.createDirectory(
+            at: target.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let originalData = Data("legacy-original".utf8)
+        try rule.replacementData.write(to: target)
+
+        let patchRoot = directory.appendingPathComponent("Application Support/PatchProjects", isDirectory: true)
+        let legacyBackupRoot = patchRoot.appendingPathComponent("Backups", isDirectory: true)
+        let transactionID = UUID()
+        let transactionDirectory = legacyBackupRoot
+            .appendingPathComponent(project.id.uuidString, isDirectory: true)
+            .appendingPathComponent(transactionID.uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: transactionDirectory, withIntermediateDirectories: true)
+
+        let backupName = "\(rule.id.uuidString).original"
+        let originalBackupURL = transactionDirectory.appendingPathComponent(backupName)
+        try (corruptOriginalBackup ? Data("corrupt-backup".utf8) : originalData)
+            .write(to: originalBackupURL)
+        let appliedName = "\(rule.id.uuidString).applied"
+        try rule.replacementData.write(to: transactionDirectory.appendingPathComponent(appliedName))
+
+        let containerFingerprint = WQPatchCodec.digest(
+            Data(PatchPathValidator.canonicalFileURL(containerRoot).path.utf8)
+        )
+        let record = Test3105JournalRecord(
+            ruleID: rule.id,
+            bundleID: rule.bundleID,
+            relativePath: rule.relativePath,
+            containerFingerprint: containerFingerprint,
+            originalExisted: true,
+            backupFilename: backupName,
+            originalDigest: WQPatchCodec.digest(originalData),
+            replacementDigest: WQPatchCodec.digest(rule.replacementData),
+            appliedFilename: appliedName
+        )
+        let journal = Test3105Journal(
+            schemaVersion: 2,
+            transactionID: transactionID,
+            projectID: project.id,
+            createdAt: Date(),
+            status: status,
+            records: [record],
+            createdDirectories: nil
+        )
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        let journalData = try encoder.encode(journal)
+        let originalJournalURL = transactionDirectory.appendingPathComponent("journal.plist")
+        try journalData.write(to: originalJournalURL)
+        let packageData = try WQPatchCodec.encode(project: project, password: nil)
+        try FileManager.default.createDirectory(at: patchRoot, withIntermediateDirectories: true)
+        try packageData.write(to: patchRoot.appendingPathComponent("legacy.3105"))
+        return (
+            containerRoot,
+            patchRoot,
+            legacyBackupRoot,
+            target,
+            originalJournalURL,
+            originalBackupURL,
+            journalData,
+            originalData,
+            packageData
+        )
     }
 
     private static func testConcurrentMultiBundleApply() throws {
@@ -2377,6 +3126,1656 @@ private enum WQPatchTests {
             try check(
                 orphanedFiles["state"] as? String == WQPatchInstallationState.recoveryRequired.rawValue,
                 "matching replacement bytes without an active receipt require recovery"
+            )
+        }
+    }
+
+    private static func testAppGroupPatchTargets() throws {
+        try withTemporaryDirectory { directory in
+            let groupID = "group.com.example.shared"
+            let root = directory.appendingPathComponent("app-group", isDirectory: true)
+            let backups = directory.appendingPathComponent("backups", isDirectory: true)
+            let target = root.appendingPathComponent("Documents/shared.bin")
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data("group-original".utf8).write(to: target)
+            let now = Date()
+            let rule = WQPatchRule(
+                id: UUID(),
+                bundleID: groupID,
+                relativePath: "Documents/shared.bin",
+                replacementFilename: "shared.bin",
+                replacementData: Data("group-patched".utf8)
+            )
+            let project = WQPatchProject(
+                id: UUID(),
+                name: "App Group Target",
+                author: "Test Author",
+                isPrivate: false,
+                createdAt: now,
+                updatedAt: now,
+                bundleIdentifiers: [groupID],
+                directories: [],
+                rules: [rule]
+            )
+            _ = try WQPatchTransaction.apply(
+                project: project,
+                containerRoots: [groupID: root],
+                backupRoot: backups
+            )
+            try check(
+                try Data(contentsOf: target) == Data("group-patched".utf8),
+                "a canonical App Group target can be applied against its explicitly supplied root"
+            )
+            try WQPatchTransaction.restore(
+                projectID: project.id,
+                containerRoots: [groupID: root],
+                backupRoot: backups
+            )
+            try check(
+                try Data(contentsOf: target) == Data("group-original".utf8),
+                "App Group target restoration uses the same journal and backup protections"
+            )
+        }
+    }
+
+    private static func testApplyPreviewClassifiesDestinations() throws {
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("container", isDirectory: true)
+            let backups = directory.appendingPathComponent("backups", isDirectory: true)
+            let documents = root.appendingPathComponent("Documents", isDirectory: true)
+            let outside = directory.appendingPathComponent("outside.bin")
+            try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+            try Data("existing".utf8).write(to: documents.appendingPathComponent("existing.bin"))
+            try Data("outside".utf8).write(to: outside)
+            try FileManager.default.createSymbolicLink(
+                at: documents.appendingPathComponent("linked.bin"),
+                withDestinationURL: outside
+            )
+            let project = makeProject(name: "Destination Preview", rules: [
+                makeRule(path: "Documents/existing.bin", replacement: Data("replace".utf8)),
+                makeRule(path: "Documents/new.bin", replacement: Data("create".utf8)),
+                makeRule(path: "Documents/linked.bin", replacement: Data("unsafe".utf8))
+            ])
+            let preview = try WQPatchTransaction.previewApply(
+                project: project,
+                containerRoots: [bundleID: root],
+                backupRoot: backups
+            )
+            func classification(_ path: String) -> String? {
+                preview.first { $0["relativePath"] as? String == path }?["classification"] as? String
+            }
+            try check(
+                classification("Documents/existing.bin") == "replace_file",
+                "preview identifies the existing destination that will be replaced"
+            )
+            try check(
+                classification("Documents/new.bin") == "new_file",
+                "preview identifies a destination that will be created"
+            )
+            try check(
+                classification("Documents/linked.bin") == "conflict",
+                "preview surfaces a symlink destination as a conflict"
+            )
+            try check(
+                try Data(contentsOf: outside) == Data("outside".utf8),
+                "preview does not follow or modify the symlink destination"
+            )
+        }
+    }
+
+    private static func testApplyPreviewDoesNotCreatePersistentState() throws {
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("container", isDirectory: true)
+            let backups = directory.appendingPathComponent("missing-backups", isDirectory: true)
+            let target = root.appendingPathComponent("Documents/state.bin")
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data("original".utf8).write(to: target)
+            let project = makeProject(name: "Read-only Apply preview", rules: [
+                makeRule(path: "Documents/state.bin", replacement: Data("replacement".utf8))
+            ])
+            let keyStore = TestJournalKeyStore()
+            WQPatchTransaction.setTestJournalKeyStore(keyStore)
+            defer { WQPatchTransaction.setTestJournalKeyStore(nil) }
+
+            let before = try filesystemInventory(roots: [root, backups])
+            _ = try WQPatchTransaction.previewApply(
+                project: project,
+                containerRoots: [bundleID: root],
+                backupRoot: backups
+            )
+            let after = try filesystemInventory(roots: [root, backups])
+            try check(before == after, "Apply preview leaves directories and files unchanged")
+            try check(!FileManager.default.fileExists(atPath: backups.path),
+                      "Apply preview does not create the backup root or transactions.lock")
+            try check(keyStore.counts.creates == 0,
+                      "Apply preview does not create the persistent HMAC key")
+        }
+    }
+
+    private static func testApplyRejectsStalePreview() throws {
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("container", isDirectory: true)
+            let backups = directory.appendingPathComponent("backups", isDirectory: true)
+            let target = root.appendingPathComponent("Documents/state.bin")
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data("previewed".utf8).write(to: target)
+            let project = makeProject(name: "Stale Preview", rules: [
+                makeRule(path: "Documents/state.bin", replacement: Data("replacement".utf8))
+            ])
+            let preview = try WQPatchTransaction.previewApply(
+                project: project,
+                containerRoots: [bundleID: root],
+                backupRoot: backups
+            )
+            guard let token = preview.first?["previewToken"] as? String else {
+                throw TestFailure.assertion("apply preview returns a bound preview token")
+            }
+            try Data("changed after preview".utf8).write(to: target, options: .atomic)
+
+            do {
+                _ = try WQPatchTransaction.apply(
+                    project: project,
+                    containerRoot: root,
+                    backupRoot: backups,
+                    expectedPreviewToken: token
+                )
+                throw TestFailure.assertion("stale preview was unexpectedly applied")
+            } catch WQPatchError.stalePreview {
+            }
+            try check(
+                try Data(contentsOf: target) == Data("changed after preview".utf8),
+                "stale preview leaves a changed target untouched"
+            )
+            try check(
+                try WQPatchTransaction.validatedActiveReceipt(projectID: project.id, backupRoot: backups) == nil,
+                "stale preview does not create an active transaction"
+            )
+            let refreshedPreview = try WQPatchTransaction.previewApply(
+                project: project,
+                containerRoots: [bundleID: root],
+                backupRoot: backups
+            )
+            guard let refreshedToken = refreshedPreview.first?["previewToken"] as? String else {
+                throw TestFailure.assertion("refreshed preview returns a new operation token")
+            }
+            _ = try WQPatchTransaction.apply(
+                project: project,
+                containerRoot: root,
+                backupRoot: backups,
+                expectedPreviewToken: refreshedToken
+            )
+            try check(
+                try Data(contentsOf: target) == Data("replacement".utf8),
+                "reconfirmed preview applies only after the user-visible state is refreshed"
+            )
+        }
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("container", isDirectory: true)
+            let backups = directory.appendingPathComponent("backups", isDirectory: true)
+            let target = root.appendingPathComponent("Documents/new.bin")
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let project = makeProject(name: "New File Preview", rules: [
+                makeRule(path: "Documents/new.bin", replacement: Data("patch".utf8))
+            ])
+            let preview = try WQPatchTransaction.previewApply(
+                project: project,
+                containerRoots: [bundleID: root],
+                backupRoot: backups
+            )
+            guard let token = preview.first?["previewToken"] as? String else {
+                throw TestFailure.assertion("new-file preview returns a bound preview token")
+            }
+            try Data("appeared after preview".utf8).write(to: target)
+            do {
+                _ = try WQPatchTransaction.apply(
+                    project: project,
+                    containerRoot: root,
+                    backupRoot: backups,
+                    expectedPreviewToken: token
+                )
+                throw TestFailure.assertion("new file appearing after preview was unexpectedly replaced")
+            } catch WQPatchError.stalePreview {
+            }
+            try check(
+                try Data(contentsOf: target) == Data("appeared after preview".utf8),
+                "newly appeared file is not replaced without a refreshed confirmation"
+            )
+        }
+    }
+
+    private static func testRestorePreviewRejectsChangedPatchCreatedFile() throws {
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("container", isDirectory: true)
+            let backups = directory.appendingPathComponent("backups", isDirectory: true)
+            let target = root.appendingPathComponent("Documents/created.bin")
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let project = makeProject(name: "Changed New File", rules: [
+                makeRule(path: "Documents/created.bin", replacement: Data("patch-created".utf8))
+            ])
+            _ = try WQPatchTransaction.apply(project: project, containerRoot: root, backupRoot: backups)
+            try Data("user data".utf8).write(to: target, options: .atomic)
+
+            let preview = try WQPatchTransaction.restorePreview(
+                project: project,
+                containerRoots: [bundleID: root],
+                backupRoots: [backups]
+            )
+            let targets = preview["targets"] as? [[String: Any]] ?? []
+            try check(preview["canRestore"] as? Bool == false,
+                      "a modified patch-created file without an original backup cannot be restored")
+            try check(targets.first?["classification"] as? String == "conflict",
+                      "preview marks unbacked user data as a conflict")
+            try expectFailure("restore refuses to remove changed patch-created user data") {
+                try WQPatchTransaction.restore(
+                    projectID: project.id,
+                    containerRoot: root,
+                    backupRoot: backups
+                )
+            }
+            try check(try Data(contentsOf: target) == Data("user data".utf8),
+                      "restore preserves user data in a patch-created target")
+        }
+    }
+
+    private static func testRestorePreviewAllowsModifiedTargetsWithValidBackups() throws {
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("container", isDirectory: true)
+            let backups = directory.appendingPathComponent("backups", isDirectory: true)
+            let target = root.appendingPathComponent("Documents/changed.bin")
+            let missingTarget = root.appendingPathComponent("Documents/missing.bin")
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data("original".utf8).write(to: target)
+            try Data("missing-original".utf8).write(to: missingTarget)
+            let project = makeProject(name: "Modified Restore Preview", rules: [
+                makeRule(path: "Documents/changed.bin", replacement: Data("patched".utf8)),
+                makeRule(path: "Documents/missing.bin", replacement: Data("missing-patched".utf8))
+            ])
+            _ = try WQPatchTransaction.apply(project: project, containerRoot: root, backupRoot: backups)
+            try Data("user change".utf8).write(to: target, options: .atomic)
+            try FileManager.default.removeItem(at: missingTarget)
+
+            let preview = try WQPatchTransaction.restorePreview(
+                project: project,
+                containerRoots: [bundleID: root],
+                backupRoots: [backups]
+            )
+            let targets = preview["targets"] as? [[String: Any]] ?? []
+            try check(preview["canRestore"] as? Bool == true,
+                      "a modified destination remains restorable when journal and backups are valid")
+            try check(preview["requiresChangedConfirmation"] as? Bool == true,
+                      "modified destination requires explicit confirmation")
+            try check(preview["state"] as? String == WQPatchInstallationState.modified.rawValue,
+                      "modified destination is reported as modified")
+            try check(targets.first?["classification"] as? String == "modified",
+                      "restore preview identifies the changed destination")
+            try check(
+                targets.first(where: { $0["relativePath"] as? String == "Documents/missing.bin" })?["classification"] as? String == "missing",
+                "restore preview permits recreating a missing original from its verified backup"
+            )
+            do {
+                try WQPatchTransaction.restore(
+                    projectID: project.id,
+                    containerRoot: root,
+                    backupRoot: backups,
+                    allowChangedTargets: true
+                )
+                throw TestFailure.assertion("allowChangedTargets without a consent-bound preview is rejected")
+            } catch let error as WQPatchError {
+                guard case .stalePreview = error else {
+                    throw TestFailure.assertion("changed-target restoration requires a preview token")
+                }
+            }
+            let confirmedPreview = try WQPatchTransaction.restorePreview(
+                project: project,
+                containerRoots: [bundleID: root],
+                backupRoots: [backups],
+                allowChangedTargets: true
+            )
+            guard let previewToken = confirmedPreview["previewToken"] as? String else {
+                throw TestFailure.assertion("confirmed modified Restore preview supplies an operation token")
+            }
+            try WQPatchTransaction.restore(
+                projectID: project.id,
+                containerRoot: root,
+                backupRoot: backups,
+                allowChangedTargets: true,
+                previewToken: previewToken
+            )
+            try check(
+                try Data(contentsOf: target) == Data("original".utf8)
+                    && Data(contentsOf: missingTarget) == Data("missing-original".utf8),
+                "Restore recovers both modified and missing destinations from verified originals"
+            )
+        }
+    }
+
+    private static func testRestorePreviewRejectsMissingBackups() throws {
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("container", isDirectory: true)
+            let backups = directory.appendingPathComponent("missing-backups", isDirectory: true)
+            let target = root.appendingPathComponent("Documents/file.bin")
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data("patched-without-journal".utf8).write(to: target)
+            let project = makeProject(name: "No Backup Restore", rules: [
+                makeRule(path: "Documents/file.bin", replacement: Data("patched-without-journal".utf8))
+            ])
+            let preview = try WQPatchTransaction.restorePreview(
+                project: project,
+                containerRoots: [bundleID: root],
+                backupRoots: [backups]
+            )
+            try check(preview["canRestore"] as? Bool == false,
+                      "a matching patch file without a valid journal and backup cannot be restored")
+        }
+    }
+
+    private static func testRestorePreviewDoesNotCreateMissingRoots() throws {
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("missing-container", isDirectory: true)
+            let backups = directory.appendingPathComponent("missing-backups", isDirectory: true)
+            let project = makeProject(name: "Missing Restore roots", rules: [
+                makeRule(path: "Documents/file.bin", replacement: Data("patched".utf8))
+            ])
+            let before = try filesystemInventory(roots: [root, backups])
+            try expectFailure("Restore preview rejects nonexistent container roots") {
+                _ = try WQPatchTransaction.restorePreview(
+                    project: project,
+                    containerRoots: [bundleID: root],
+                    backupRoots: [backups]
+                )
+            }
+            let after = try filesystemInventory(roots: [root, backups])
+            try check(before == after,
+                      "failed preview leaves nonexistent container and backup roots absent")
+            try check(!FileManager.default.fileExists(atPath: root.path)
+                          && !FileManager.default.fileExists(atPath: backups.path),
+                      "Restore preview creates no missing roots")
+        }
+    }
+
+    private static func testRestorePreviewDoesNotCreateMissingLock() throws {
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("container", isDirectory: true)
+            let backups = directory.appendingPathComponent("backups", isDirectory: true)
+            let target = root.appendingPathComponent("Documents/file.bin")
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data("original".utf8).write(to: target)
+            let project = makeProject(name: "Read-only Restore preview", rules: [
+                makeRule(path: "Documents/file.bin", replacement: Data("patched".utf8))
+            ])
+            _ = try WQPatchTransaction.apply(project: project, containerRoot: root, backupRoot: backups)
+            let lockURL = backups.appendingPathComponent("transactions.lock")
+            let beforeLockedPreview = try filesystemInventory(roots: [root, backups])
+            let lockedPreview = try WQPatchTransaction.restorePreview(
+                project: project,
+                containerRoots: [bundleID: root],
+                backupRoots: [backups]
+            )
+            let afterLockedPreview = try filesystemInventory(roots: [root, backups])
+            try check(lockedPreview["canRestore"] as? Bool == true
+                          && beforeLockedPreview == afterLockedPreview,
+                      "shared read locking does not mutate an existing transaction lock or its contents")
+            let lockRemoval = lockURL.path.withCString { unlink($0) }
+            try check(lockRemoval == 0, "test removes only its temporary transaction lock")
+            let before = try filesystemInventory(roots: [root, backups])
+            let preview = try WQPatchTransaction.restorePreview(
+                project: project,
+                containerRoots: [bundleID: root],
+                backupRoots: [backups]
+            )
+            let after = try filesystemInventory(roots: [root, backups])
+            try check(preview["canRestore"] as? Bool == true,
+                      "modern transaction remains previewable without a lock file")
+            try check(before == after,
+                      "modern Restore preview does not recreate locks or mutate inspected files")
+            try check(!FileManager.default.fileExists(atPath: lockURL.path),
+                      "Restore preview leaves transactions.lock absent")
+        }
+    }
+
+    private static func testRestoreRejectsStalePreviewAndPreservesChanges() throws {
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("container", isDirectory: true)
+            let backups = directory.appendingPathComponent("backups", isDirectory: true)
+            let target = root.appendingPathComponent("Documents/file.bin")
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data("original".utf8).write(to: target)
+            let project = makeProject(name: "Stale Restore Preview", rules: [
+                makeRule(path: "Documents/file.bin", replacement: Data("patched".utf8))
+            ])
+            _ = try WQPatchTransaction.apply(project: project, containerRoot: root, backupRoot: backups)
+            let previewToken = try restorePreviewToken(
+                project: project,
+                root: root,
+                backups: backups,
+                allowChangedTargets: false
+            )
+            let newerContents = Data("newer external content".utf8)
+            try newerContents.write(to: target, options: .atomic)
+
+            do {
+                try WQPatchTransaction.restore(
+                    projectID: project.id,
+                    containerRoot: root,
+                    backupRoot: backups,
+                    previewToken: previewToken
+                )
+                throw TestFailure.assertion("a Restore token rejects a destination changed after preview")
+            } catch let error as WQPatchError {
+                guard case .stalePreview = error else {
+                    throw TestFailure.assertion("stale Restore preview reports the dedicated stale-preview error")
+                }
+            }
+            try check(try Data(contentsOf: target) == newerContents,
+                      "a stale Restore preview preserves the newer destination contents")
+        }
+    }
+
+    private static func testRestoreRejectsChangedJournalAfterPreview() throws {
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("container", isDirectory: true)
+            let backups = directory.appendingPathComponent("backups", isDirectory: true)
+            let target = root.appendingPathComponent("Documents/file.bin")
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data("original".utf8).write(to: target)
+            let project = makeProject(name: "Changed Restore Journal", rules: [
+                makeRule(path: "Documents/file.bin", replacement: Data("patched".utf8))
+            ])
+            let receipt = try WQPatchTransaction.apply(
+                project: project,
+                containerRoot: root,
+                backupRoot: backups
+            )
+            let previewToken = try restorePreviewToken(
+                project: project,
+                root: root,
+                backups: backups,
+                allowChangedTargets: false
+            )
+            try Data("tampered journal".utf8).write(to: receipt.journalURL, options: .atomic)
+
+            do {
+                try WQPatchTransaction.restore(
+                    projectID: project.id,
+                    containerRoot: root,
+                    backupRoot: backups,
+                    previewToken: previewToken
+                )
+                throw TestFailure.assertion("a Restore token rejects a journal changed after preview")
+            } catch let error as WQPatchError {
+                guard case .stalePreview = error else {
+                    throw TestFailure.assertion("changed journal invalidates the Restore preview")
+                }
+            }
+            try check(try Data(contentsOf: target) == Data("patched".utf8),
+                      "Restore preserves the target when the authenticated journal changed")
+        }
+    }
+
+    private static func testRestoreRejectsChangedBackupAfterPreview() throws {
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("container", isDirectory: true)
+            let backups = directory.appendingPathComponent("backups", isDirectory: true)
+            let target = root.appendingPathComponent("Documents/file.bin")
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data("original".utf8).write(to: target)
+            let project = makeProject(name: "Changed Restore Backup", rules: [
+                makeRule(path: "Documents/file.bin", replacement: Data("patched".utf8))
+            ])
+            let receipt = try WQPatchTransaction.apply(
+                project: project,
+                containerRoot: root,
+                backupRoot: backups
+            )
+            let previewToken = try restorePreviewToken(
+                project: project,
+                root: root,
+                backups: backups,
+                allowChangedTargets: false
+            )
+            let journal = try PropertyListDecoder().decode(
+                TestJournal.self,
+                from: Data(contentsOf: receipt.journalURL)
+            )
+            guard let backupName = journal.records.first?.originalBackup else {
+                throw TestFailure.assertion("applied transaction records its original backup")
+            }
+            let backupURL = receipt.journalURL.deletingLastPathComponent().appendingPathComponent(backupName)
+            try Data("tampered backup".utf8).write(to: backupURL, options: .atomic)
+
+            do {
+                try WQPatchTransaction.restore(
+                    projectID: project.id,
+                    containerRoot: root,
+                    backupRoot: backups,
+                    previewToken: previewToken
+                )
+                throw TestFailure.assertion("a Restore token rejects a backup changed after preview")
+            } catch let error as WQPatchError {
+                guard case .stalePreview = error else {
+                    throw TestFailure.assertion("changed backup invalidates the Restore preview")
+                }
+            }
+            try check(try Data(contentsOf: target) == Data("patched".utf8),
+                      "Restore does not replace a target when the confirmed backup changed")
+        }
+    }
+
+    private static func testRestoreRechecksTargetsBeforeReplacement() throws {
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("container", isDirectory: true)
+            let backups = directory.appendingPathComponent("backups", isDirectory: true)
+            let target = root.appendingPathComponent("Documents/file.bin")
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data("original".utf8).write(to: target)
+            let project = makeProject(name: "Restore Replace Race", rules: [
+                makeRule(path: "Documents/file.bin", replacement: Data("patched".utf8))
+            ])
+            _ = try WQPatchTransaction.apply(project: project, containerRoot: root, backupRoot: backups)
+            try Data("user-edited".utf8).write(to: target, options: .atomic)
+            let previewToken = try restorePreviewToken(
+                project: project,
+                root: root,
+                backups: backups,
+                allowChangedTargets: true
+            )
+            let newerContents = Data("changed after confirmation".utf8)
+
+            do {
+                try WQPatchTransaction.restore(
+                    projectID: project.id,
+                    containerRoot: root,
+                    backupRoot: backups,
+                    allowChangedTargets: true,
+                    previewToken: previewToken,
+                    beforeWrite: { _ in try newerContents.write(to: target, options: .atomic) }
+                )
+                throw TestFailure.assertion("Restore rechecks the confirmed state before each replacement")
+            } catch let error as WQPatchError {
+                guard case .stalePreview = error else {
+                    throw TestFailure.assertion("a replacement race reports a stale Restore preview")
+                }
+            }
+            try check(try Data(contentsOf: target) == newerContents,
+                      "the content written after confirmation is not overwritten")
+        }
+    }
+
+    private static func testRestorePreviewTokenReplayAfterRollbackRejected() throws {
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("container", isDirectory: true)
+            let backups = directory.appendingPathComponent("backups", isDirectory: true)
+            let documents = root.appendingPathComponent("Documents", isDirectory: true)
+            try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+            let first = documents.appendingPathComponent("first.bin")
+            let second = documents.appendingPathComponent("second.bin")
+            try Data("original-first".utf8).write(to: first)
+            try Data("original-second".utf8).write(to: second)
+            let project = makeProject(name: "Restore token after rollback", rules: [
+                makeRule(path: "Documents/first.bin", replacement: Data("patched-first".utf8)),
+                makeRule(path: "Documents/second.bin", replacement: Data("patched-second".utf8))
+            ])
+            _ = try WQPatchTransaction.apply(project: project, containerRoot: root, backupRoot: backups)
+            let token = try restorePreviewToken(
+                project: project,
+                root: root,
+                backups: backups,
+                allowChangedTargets: false
+            )
+
+            try expectFailure("injected Restore failure rolls back and consumes its preview token") {
+                try WQPatchTransaction.restore(
+                    projectID: project.id,
+                    containerRoot: root,
+                    backupRoot: backups,
+                    previewToken: token,
+                    beforeWrite: { if $0 == 1 { throw TestFailure.injected } }
+                )
+            }
+            try check(
+                try Data(contentsOf: first) == Data("patched-first".utf8)
+                    && Data(contentsOf: second) == Data("patched-second".utf8),
+                "failed Restore rollback returns all targets to their applied contents"
+            )
+            do {
+                try WQPatchTransaction.restore(
+                    projectID: project.id,
+                    containerRoot: root,
+                    backupRoot: backups,
+                    previewToken: token
+                )
+                throw TestFailure.assertion("a Restore token cannot be replayed after rollback")
+            } catch WQPatchError.stalePreview {
+            }
+            try check(
+                try Data(contentsOf: first) == Data("patched-first".utf8)
+                    && Data(contentsOf: second) == Data("patched-second".utf8),
+                "replayed stale token does not alter the rolled-back targets"
+            )
+        }
+    }
+
+    private static func testFinalReplaceSubstitutionPreservesExternalContent() throws {
+        // Replace path: the destination is substituted after the last
+        // validation, in the window just before the final rename.
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("container", isDirectory: true)
+            let backups = directory.appendingPathComponent("backups", isDirectory: true)
+            let target = root.appendingPathComponent("Documents/file.bin")
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data("original".utf8).write(to: target)
+            let project = makeProject(name: "Final Replace Race", rules: [
+                makeRule(path: "Documents/file.bin", replacement: Data("patched".utf8))
+            ])
+            _ = try WQPatchTransaction.apply(project: project, containerRoot: root, backupRoot: backups)
+            let previewToken = try restorePreviewToken(
+                project: project,
+                root: root,
+                backups: backups,
+                allowChangedTargets: false
+            )
+            let external = Data("external final-window content".utf8)
+            var substituted = false
+            defer {
+#if WQPATCH_TESTING
+                WQPatchTransaction.testBeforeFinalReplace = nil
+#endif
+            }
+#if WQPATCH_TESTING
+            WQPatchTransaction.testBeforeFinalReplace = {
+                if !substituted {
+                    substituted = true
+                    try external.write(to: target, options: .atomic)
+                }
+            }
+#endif
+            do {
+                try WQPatchTransaction.restore(
+                    projectID: project.id,
+                    containerRoot: root,
+                    backupRoot: backups,
+                    previewToken: previewToken
+                )
+                throw TestFailure.assertion(
+                    "substituting the destination in the final window must not be overwritten"
+                )
+            } catch let error as WQPatchError {
+                switch error {
+                case .targetModified, .recoveryRequired:
+                    break
+                default:
+                    throw TestFailure.assertion(
+                        "final-window substitution reports targetModified or recoveryRequired"
+                    )
+                }
+            }
+            try check(substituted, "the final-window substitution actually happened")
+            try check(
+                try Data(contentsOf: target) == external,
+                "content substituted in the final replace window is preserved"
+            )
+        }
+        // Remove path: a patch-created file is substituted just before the
+        // final unlink; the external content must not be deleted.
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("container", isDirectory: true)
+            let backups = directory.appendingPathComponent("backups", isDirectory: true)
+            let target = root.appendingPathComponent("Documents/created.bin")
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let project = makeProject(name: "Final Remove Race", rules: [
+                makeRule(path: "Documents/created.bin", replacement: Data("patch-created".utf8))
+            ])
+            _ = try WQPatchTransaction.apply(project: project, containerRoot: root, backupRoot: backups)
+            let previewToken = try restorePreviewToken(
+                project: project,
+                root: root,
+                backups: backups,
+                allowChangedTargets: false
+            )
+            let external = Data("external content, not patch-created".utf8)
+            var substituted = false
+            defer {
+#if WQPATCH_TESTING
+                WQPatchTransaction.testBeforeFinalReplace = nil
+#endif
+            }
+#if WQPATCH_TESTING
+            WQPatchTransaction.testBeforeFinalReplace = {
+                if !substituted {
+                    substituted = true
+                    try external.write(to: target, options: .atomic)
+                }
+            }
+#endif
+            do {
+                try WQPatchTransaction.restore(
+                    projectID: project.id,
+                    containerRoot: root,
+                    backupRoot: backups,
+                    previewToken: previewToken
+                )
+                throw TestFailure.assertion(
+                    "substituting a patch-created file in the final window must not delete it"
+                )
+            } catch let error as WQPatchError {
+                switch error {
+                case .targetModified, .recoveryRequired:
+                    break
+                default:
+                    throw TestFailure.assertion(
+                        "final-window substitution before removal reports targetModified or recoveryRequired"
+                    )
+                }
+            }
+            try check(substituted, "the final-window substitution before removal actually happened")
+            try check(
+                try Data(contentsOf: target) == external,
+                "content substituted in the final remove window is not deleted"
+            )
+        }
+    }
+
+    private static func testQuarantineDirectorySyncFailureRestoresOriginal() throws {
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("container", isDirectory: true)
+            let backups = directory.appendingPathComponent("backups", isDirectory: true)
+            let target = root.appendingPathComponent("Documents/file.bin")
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let original = Data("original-before-fsync-failure".utf8)
+            try original.write(to: target)
+            let project = makeProject(name: "Quarantine fsync failure", rules: [
+                makeRule(path: "Documents/file.bin", replacement: Data("patched".utf8))
+            ])
+            defer {
+#if WQPATCH_TESTING
+                WQPatchTransaction.testNextDirectorySyncError = nil
+#endif
+            }
+#if WQPATCH_TESTING
+            WQPatchTransaction.testNextDirectorySyncError = EIO
+#endif
+            try expectFailure("directory fsync failure aborts Apply") {
+                _ = try WQPatchTransaction.apply(
+                    project: project,
+                    containerRoot: root,
+                    backupRoot: backups
+                )
+            }
+            try check(
+                try Data(contentsOf: target) == original,
+                "fsync failure restores the original destination instead of leaving a silent replacement"
+            )
+            let active = try WQPatchTransaction.validatedActiveReceipt(
+                projectID: project.id,
+                backupRoot: backups
+            )
+            try check(active == nil, "failed Apply leaves no active transaction after successful rollback")
+        }
+    }
+
+    private static func testQuarantineSyncFailurePreservesChangedOriginal() throws {
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("container", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let target = root.appendingPathComponent("file.bin")
+            let original = Data("original-before-quarantine".utf8)
+            let changed = Data("changed-during-quarantine".utf8)
+            try original.write(to: target)
+            var info = stat()
+            guard target.path.withCString({ lstat($0, &info) }) == 0 else {
+                throw TestFailure.assertion("could not inspect the original test file")
+            }
+            let mode = UInt16(info.st_mode & 0o7777)
+            var mutated = false
+            defer {
+#if WQPATCH_TESTING
+                WQPatchTransaction.testBeforeFinalReplace = nil
+                WQPatchTransaction.testNextDirectorySyncError = nil
+#endif
+            }
+#if WQPATCH_TESTING
+            WQPatchTransaction.testBeforeFinalReplace = {
+                guard !mutated else { return }
+                let fd = target.path.withCString {
+                    open($0, O_WRONLY | O_CLOEXEC | O_NOFOLLOW)
+                }
+                guard fd >= 0 else { return }
+                defer { close(fd) }
+                guard ftruncate(fd, 0) == 0 else { return }
+                let count = changed.withUnsafeBytes { bytes in
+                    Darwin.write(fd, bytes.baseAddress, bytes.count)
+                }
+                mutated = count == changed.count && fsync(fd) == 0
+            }
+            WQPatchTransaction.testNextDirectorySyncError = EIO
+#endif
+            try expectFailure("quarantine sync failure does not move changed data back silently") {
+                try SecurePatchFileSystem.atomicReplace(
+                    Data("replacement".utf8),
+                    relativePath: "file.bin",
+                    root: root,
+                    expectedCurrentDigest: WQPatchCodec.digest(original),
+                    expectedAbsent: false,
+                    expectedCurrentMode: mode,
+                    mode: mode
+                )
+            }
+            try check(mutated, "the original inode changed in the final replacement window")
+            try check(
+                !FileManager.default.fileExists(atPath: target.path),
+                "a mismatching quarantined inode is not blindly restored over an uncertain destination"
+            )
+            let preserved = try FileManager.default.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: []
+            ).filter { $0.lastPathComponent.hasPrefix(".wqpatch-replace-") }
+                .compactMap { try? Data(contentsOf: $0) }
+                .contains(changed)
+            try check(preserved, "changed original data remains in quarantine for recovery")
+        }
+    }
+
+    private static func testDirectorySyncEINVALFailsClosed() throws {
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("container", isDirectory: true)
+            let backups = directory.appendingPathComponent("backups", isDirectory: true)
+            let target = root.appendingPathComponent("Documents/file.bin")
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let original = Data("original-before-EINVAL".utf8)
+            try original.write(to: target)
+            let project = makeProject(name: "Directory fsync EINVAL", rules: [
+                makeRule(path: "Documents/file.bin", replacement: Data("patched".utf8))
+            ])
+            defer {
+#if WQPATCH_TESTING
+                WQPatchTransaction.testNextDirectorySyncError = nil
+#endif
+            }
+#if WQPATCH_TESTING
+            WQPatchTransaction.testNextDirectorySyncError = EINVAL
+#endif
+            try expectFailure("EINVAL from directory fsync is not treated as success") {
+                _ = try WQPatchTransaction.apply(
+                    project: project,
+                    containerRoot: root,
+                    backupRoot: backups
+                )
+            }
+            try check(try Data(contentsOf: target) == original,
+                      "failed directory durability leaves the original target intact")
+            try check(
+                try WQPatchTransaction.validatedActiveReceipt(
+                    projectID: project.id,
+                    backupRoot: backups
+                ) == nil,
+                "directory fsync EINVAL does not publish an active transaction"
+            )
+        }
+    }
+
+    private static func testQuarantineEntrySubstitutionIsPreserved() throws {
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("container", isDirectory: true)
+            let backups = directory.appendingPathComponent("backups", isDirectory: true)
+            let documents = root.appendingPathComponent("Documents", isDirectory: true)
+            let target = documents.appendingPathComponent("file.bin")
+            try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+            let original = Data("original".utf8)
+            try original.write(to: target)
+            let foreign = Data("foreign quarantine substitution".utf8)
+            let project = makeProject(name: "Quarantine substitution", rules: [
+                makeRule(path: "Documents/file.bin", replacement: Data("patched".utf8))
+            ])
+            var substituted = false
+            defer {
+#if WQPATCH_TESTING
+                WQPatchTransaction.testBeforeUnlinkVerified = nil
+#endif
+            }
+#if WQPATCH_TESTING
+            WQPatchTransaction.testBeforeUnlinkVerified = { directoryFD, entryName in
+                guard !substituted else { return }
+                substituted = true
+                let removed = entryName.withCString {
+                    unlinkat(directoryFD, $0, 0)
+                }
+                guard removed == 0 else { return }
+                let replacementFD = entryName.withCString {
+                    openat(
+                        directoryFD,
+                        $0,
+                        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                        mode_t(0o600)
+                    )
+                }
+                guard replacementFD >= 0 else { return }
+                defer { close(replacementFD) }
+                let bytesWritten = foreign.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                    Darwin.write(replacementFD, bytes.baseAddress, bytes.count)
+                }
+                if bytesWritten != foreign.count { substituted = false }
+            }
+#endif
+            try expectFailure("quarantine inode substitution aborts Apply") {
+                _ = try WQPatchTransaction.apply(
+                    project: project,
+                    containerRoot: root,
+                    backupRoot: backups
+                )
+            }
+            try check(substituted, "the quarantine entry was replaced during the verification window")
+            try check(
+                try Data(contentsOf: target) == original,
+                "failed operation rollback preserves the destination's original content"
+            )
+            let preservedSubstitution = try FileManager.default.contentsOfDirectory(
+                at: documents,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: []
+            ).filter { $0.lastPathComponent.hasPrefix(".wqpatch-replace-") }
+                .compactMap { try? Data(contentsOf: $0) }
+                .contains(foreign)
+            try check(
+                preservedSubstitution,
+                "foreign content substituted into quarantine is preserved and never unlinked"
+            )
+        }
+    }
+
+    private static func testQuarantineInPlaceMutationIsPreserved() throws {
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("container", isDirectory: true)
+            let backups = directory.appendingPathComponent("backups", isDirectory: true)
+            let documents = root.appendingPathComponent("Documents", isDirectory: true)
+            let target = documents.appendingPathComponent("file.bin")
+            try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+            let original = Data("original content".utf8)
+            let changed = Data("changed in place".utf8)
+            try original.write(to: target)
+            let project = makeProject(name: "Quarantine in-place mutation", rules: [
+                makeRule(path: "Documents/file.bin", replacement: Data("patched".utf8))
+            ])
+            var mutated = false
+            defer {
+#if WQPATCH_TESTING
+                WQPatchTransaction.testBeforeUnlinkVerified = nil
+#endif
+            }
+#if WQPATCH_TESTING
+            WQPatchTransaction.testBeforeUnlinkVerified = { directoryFD, entryName in
+                guard !mutated else { return }
+                let fd = entryName.withCString {
+                    openat(directoryFD, $0, O_WRONLY | O_CLOEXEC | O_NOFOLLOW)
+                }
+                guard fd >= 0 else { return }
+                defer { close(fd) }
+                guard ftruncate(fd, 0) == 0 else { return }
+                let count = changed.withUnsafeBytes { bytes in
+                    Darwin.write(fd, bytes.baseAddress, bytes.count)
+                }
+                mutated = count == changed.count && fsync(fd) == 0
+            }
+#endif
+            try expectFailure("same-inode quarantine content mutation is detected") {
+                _ = try WQPatchTransaction.apply(
+                    project: project,
+                    containerRoot: root,
+                    backupRoot: backups
+                )
+            }
+            try check(mutated, "the test changed the quarantined inode in place")
+            let inventory = try filesystemInventory(roots: [root, backups])
+            try check(
+                inventory.values.contains(where: { $0.contains(WQPatchCodec.digest(changed).base64EncodedString()) }),
+                "changed quarantine bytes remain available for recovery"
+            )
+        }
+    }
+
+    private static func testDirectoryRenameSourceSubstitutionPreservesBothDirectories() throws {
+        try withTemporaryDirectory { directory in
+            let staging = directory.appendingPathComponent("staging", isDirectory: true)
+            let destination = directory.appendingPathComponent("transaction", isDirectory: true)
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+            let original = Data("original staged transaction".utf8)
+            try original.write(to: staging.appendingPathComponent("marker"))
+            var substituted = false
+            defer {
+#if WQPATCH_TESTING
+                WQPatchTransaction.testBeforeDirectoryRename = nil
+#endif
+            }
+#if WQPATCH_TESTING
+            WQPatchTransaction.testBeforeDirectoryRename = { parentFD, sourceName, _ in
+                guard !substituted else { return }
+                let held = ".held-\(UUID().uuidString)"
+                let heldResult = sourceName.withCString {
+                    held.withCString { renameat(parentFD, $0, parentFD, $1) }
+                }
+                guard heldResult == 0 else { return }
+                guard sourceName.withCString({ mkdirat(parentFD, $0, mode_t(0o700)) }) == 0 else {
+                    return
+                }
+                let replacementFD = sourceName.withCString { source in
+                    openat(parentFD, source, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+                }
+                guard replacementFD >= 0 else { return }
+                defer { close(replacementFD) }
+                let foreignFD = "foreign".withCString {
+                    openat(
+                        replacementFD,
+                        $0,
+                        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                        mode_t(0o600)
+                    )
+                }
+                guard foreignFD >= 0 else { return }
+                defer { close(foreignFD) }
+                let foreign = Data("substituted source".utf8)
+                let count = foreign.withUnsafeBytes { bytes in
+                    Darwin.write(foreignFD, bytes.baseAddress, bytes.count)
+                }
+                substituted = count == foreign.count
+            }
+#endif
+            try expectFailure("source substitution between identity check and rename is rejected") {
+                try SecurePatchFileSystem.renameDirectoryExclusively(from: staging, to: destination)
+            }
+            try check(substituted, "the source directory was substituted at the rename boundary")
+            try check(
+                try Data(contentsOf: destination.appendingPathComponent("foreign"))
+                    == Data("substituted source".utf8),
+                "substituted directory is preserved at the destination"
+            )
+            let heldDirectories = try FileManager.default.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: []
+            ).filter { $0.lastPathComponent.hasPrefix(".held-") }
+            try check(heldDirectories.count == 1
+                          && Data(contentsOf: heldDirectories[0].appendingPathComponent("marker")) == original,
+                      "the original staged directory remains intact")
+        }
+    }
+
+    private static func testDirectoryRenameFsyncFailurePreservesPublishedDirectory() throws {
+        try withTemporaryDirectory { directory in
+            let staging = directory.appendingPathComponent("staging", isDirectory: true)
+            let destination = directory.appendingPathComponent("transaction", isDirectory: true)
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+            let marker = Data("durability uncertain".utf8)
+            try marker.write(to: staging.appendingPathComponent("marker"))
+            defer {
+#if WQPATCH_TESTING
+                WQPatchTransaction.testAfterDirectoryRename = nil
+                WQPatchTransaction.testNextDirectorySyncError = nil
+#endif
+            }
+#if WQPATCH_TESTING
+            WQPatchTransaction.testAfterDirectoryRename = { _, _, _ in
+                WQPatchTransaction.testNextDirectorySyncError = EIO
+            }
+#endif
+            try expectFailure("post-rename directory fsync failure is reported") {
+                try SecurePatchFileSystem.renameDirectoryExclusively(from: staging, to: destination)
+            }
+            try check(!FileManager.default.fileExists(atPath: staging.path),
+                      "uncertain rename is not unsafely reversed")
+            try check(
+                try Data(contentsOf: destination.appendingPathComponent("marker")) == marker,
+                "the published directory remains intact for recovery"
+            )
+        }
+    }
+
+    private static func testApplyPreviewTokenRejectsDifferentRootWithIdenticalContent() throws {
+        try withTemporaryDirectory { directory in
+            let rootA = directory.appendingPathComponent("container-a", isDirectory: true)
+            let rootB = directory.appendingPathComponent("container-b", isDirectory: true)
+            let backups = directory.appendingPathComponent("backups", isDirectory: true)
+            let targetA = rootA.appendingPathComponent("Documents/state.bin")
+            let targetB = rootB.appendingPathComponent("Documents/state.bin")
+            for target in [targetA, targetB] {
+                try FileManager.default.createDirectory(
+                    at: target.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try Data("identical".utf8).write(to: target)
+            }
+            let project = makeProject(name: "Root Identity", rules: [
+                makeRule(path: "Documents/state.bin", replacement: Data("patched".utf8))
+            ])
+            let preview = try WQPatchTransaction.previewApply(
+                project: project,
+                containerRoots: [bundleID: rootA],
+                backupRoot: backups
+            )
+            guard let token = preview.first?["previewToken"] as? String else {
+                throw TestFailure.assertion("apply preview returns a bound preview token")
+            }
+            do {
+                _ = try WQPatchTransaction.apply(
+                    project: project,
+                    containerRoot: rootB,
+                    backupRoot: backups,
+                    expectedPreviewToken: token
+                )
+                throw TestFailure.assertion(
+                    "a preview made on root A must not apply to root B with identical content"
+                )
+            } catch WQPatchError.stalePreview {
+            }
+            try check(
+                try Data(contentsOf: targetB) == Data("identical".utf8),
+                "the different root is left untouched"
+            )
+            try check(
+                try WQPatchTransaction.validatedActiveReceipt(
+                    projectID: project.id, backupRoot: backups
+                ) == nil,
+                "applying a preview to a different root creates no transaction"
+            )
+            let refreshedPreview = try WQPatchTransaction.previewApply(
+                project: project,
+                containerRoots: [bundleID: rootA],
+                backupRoot: backups
+            )
+            guard let refreshedToken = refreshedPreview.first?["previewToken"] as? String else {
+                throw TestFailure.assertion("refreshed preview returns a new operation token")
+            }
+            _ = try WQPatchTransaction.apply(
+                project: project,
+                containerRoot: rootA,
+                backupRoot: backups,
+                expectedPreviewToken: refreshedToken
+            )
+            try check(
+                try Data(contentsOf: targetA) == Data("patched".utf8)
+                    && Data(contentsOf: targetB) == Data("identical".utf8),
+                "the previewed root applies normally after a fresh preview"
+            )
+        }
+    }
+
+    private static func testPreviewTokenReuseAfterSuccessRejected() throws {
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("container", isDirectory: true)
+            let backups = directory.appendingPathComponent("backups", isDirectory: true)
+            let target = root.appendingPathComponent("Documents/file.bin")
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data("original".utf8).write(to: target)
+            let project = makeProject(name: "Token Reuse", rules: [
+                makeRule(path: "Documents/file.bin", replacement: Data("patched".utf8))
+            ])
+            let applyPreview = try WQPatchTransaction.previewApply(
+                project: project,
+                containerRoots: [bundleID: root],
+                backupRoot: backups
+            )
+            guard let applyToken = applyPreview.first?["previewToken"] as? String else {
+                throw TestFailure.assertion("apply preview returns a bound preview token")
+            }
+            _ = try WQPatchTransaction.apply(
+                project: project,
+                containerRoot: root,
+                backupRoot: backups,
+                expectedPreviewToken: applyToken
+            )
+            do {
+                _ = try WQPatchTransaction.apply(
+                    project: project,
+                    containerRoot: root,
+                    backupRoot: backups,
+                    expectedPreviewToken: applyToken
+                )
+                throw TestFailure.assertion("a consumed apply token must not be reusable")
+            } catch WQPatchError.stalePreview {
+            }
+            let restoreToken = try restorePreviewToken(
+                project: project,
+                root: root,
+                backups: backups,
+                allowChangedTargets: false
+            )
+            try WQPatchTransaction.restore(
+                projectID: project.id,
+                containerRoot: root,
+                backupRoot: backups,
+                previewToken: restoreToken
+            )
+            try check(
+                try Data(contentsOf: target) == Data("original".utf8),
+                "the first Restore with the token succeeds"
+            )
+            do {
+                try WQPatchTransaction.restore(
+                    projectID: project.id,
+                    containerRoot: root,
+                    backupRoot: backups,
+                    previewToken: restoreToken
+                )
+                throw TestFailure.assertion("a consumed Restore token must not be reusable")
+            } catch let error as WQPatchError {
+                switch error {
+                case .stalePreview, .restoreFailed:
+                    break
+                default:
+                    throw TestFailure.assertion(
+                        "reusing a consumed Restore token is rejected as stale or because no active transaction remains"
+                    )
+                }
+            }
+            try check(
+                try Data(contentsOf: target) == Data("original".utf8),
+                "reusing a consumed token changes nothing"
+            )
+        }
+    }
+
+    private static func testForgedOrAlteredPreviewTokenRejected() throws {
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("container", isDirectory: true)
+            let backups = directory.appendingPathComponent("backups", isDirectory: true)
+            let target = root.appendingPathComponent("Documents/file.bin")
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data("original".utf8).write(to: target)
+            let project = makeProject(name: "Forged Token", rules: [
+                makeRule(path: "Documents/file.bin", replacement: Data("patched".utf8))
+            ])
+            func applyToken() throws -> String {
+                let preview = try WQPatchTransaction.previewApply(
+                    project: project,
+                    containerRoots: [bundleID: root],
+                    backupRoot: backups
+                )
+                guard let token = preview.first?["previewToken"] as? String else {
+                    throw TestFailure.assertion("apply preview returns a bound preview token")
+                }
+                return token
+            }
+            for badToken in [try applyToken() + "x", UUID().uuidString, ""] {
+                do {
+                    _ = try WQPatchTransaction.apply(
+                        project: project,
+                        containerRoot: root,
+                        backupRoot: backups,
+                        expectedPreviewToken: badToken
+                    )
+                    throw TestFailure.assertion("a forged or altered apply token must be rejected")
+                } catch WQPatchError.stalePreview {
+                }
+            }
+            try check(
+                try Data(contentsOf: target) == Data("original".utf8),
+                "forged or altered tokens leave the target untouched"
+            )
+            _ = try WQPatchTransaction.apply(
+                project: project,
+                containerRoot: root,
+                backupRoot: backups,
+                expectedPreviewToken: try applyToken()
+            )
+            // Altering a changed-target consent token must not transfer consent.
+            try Data("user change".utf8).write(to: target, options: .atomic)
+            let consentToken = try restorePreviewToken(
+                project: project,
+                root: root,
+                backups: backups,
+                allowChangedTargets: true
+            )
+            do {
+                try WQPatchTransaction.restore(
+                    projectID: project.id,
+                    containerRoot: root,
+                    backupRoot: backups,
+                    allowChangedTargets: true,
+                    previewToken: consentToken + "x"
+                )
+                throw TestFailure.assertion("an altered consent token must be rejected")
+            } catch WQPatchError.stalePreview {
+            }
+            try check(
+                try Data(contentsOf: target) == Data("user change".utf8),
+                "an altered consent token does not overwrite the modified target"
+            )
+        }
+    }
+
+    private static func testMultiTargetRestorePartialFailurePreservesExternalChange() throws {
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("container", isDirectory: true)
+            let backups = directory.appendingPathComponent("backups", isDirectory: true)
+            let first = root.appendingPathComponent("Documents/first.bin")
+            let second = root.appendingPathComponent("Documents/second.bin")
+            try FileManager.default.createDirectory(
+                at: first.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data("first-original".utf8).write(to: first)
+            try Data("second-original".utf8).write(to: second)
+            let project = makeProject(name: "Partial Restore Failure", rules: [
+                makeRule(path: "Documents/first.bin", replacement: Data("first-patched".utf8)),
+                makeRule(path: "Documents/second.bin", replacement: Data("second-patched".utf8))
+            ])
+            _ = try WQPatchTransaction.apply(project: project, containerRoot: root, backupRoot: backups)
+            let previewToken = try restorePreviewToken(
+                project: project,
+                root: root,
+                backups: backups,
+                allowChangedTargets: false
+            )
+            let external = Data("second changed externally mid-restore".utf8)
+            do {
+                try WQPatchTransaction.restore(
+                    projectID: project.id,
+                    containerRoot: root,
+                    backupRoot: backups,
+                    previewToken: previewToken,
+                    beforeWrite: { index in
+                        // The first destination has already been restored by
+                        // the time the second write is about to happen.
+                        if index == 1 {
+                            try external.write(to: second, options: .atomic)
+                        }
+                    }
+                )
+                throw TestFailure.assertion(
+                    "an external change to the second destination must stop the Restore"
+                )
+            } catch let error as WQPatchError {
+                switch error {
+                case .stalePreview, .targetModified, .recoveryRequired:
+                    break
+                default:
+                    throw TestFailure.assertion(
+                        "partial Restore failure reports stalePreview, targetModified or recoveryRequired"
+                    )
+                }
+            }
+            try check(
+                try Data(contentsOf: second) == external,
+                "the externally changed second destination is preserved, not overwritten"
+            )
+            let firstContents = try Data(contentsOf: first)
+            try check(
+                firstContents == Data("first-original".utf8)
+                    || firstContents == Data("first-patched".utf8),
+                "the first destination is either restored or rolled back, never foreign content"
+            )
+        }
+    }
+
+    private static func testLegacyAdoptionRejectsResurrectionAfterLaterRestore() throws {
+        try withTemporaryDirectory { directory in
+            let project = makeProject(name: "Legacy Resurrection", rules: [
+                makeRule(path: "Documents/legacy.bin", replacement: Data("legacy-patched".utf8))
+            ])
+            let fixture = try makeOriginal3105Fixture(project: project, in: directory)
+            // A later legacy transaction for the same project that was
+            // already restored: the older applied journal must not come
+            // back to life as the active transaction.
+            let appliedJournal = try PropertyListDecoder().decode(
+                Test3105Journal.self,
+                from: fixture.journalData
+            )
+            let laterTransactionID = UUID()
+            let laterDirectory = fixture.legacyBackupRoot
+                .appendingPathComponent(project.id.uuidString, isDirectory: true)
+                .appendingPathComponent(laterTransactionID.uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(
+                at: laterDirectory,
+                withIntermediateDirectories: true
+            )
+            for record in appliedJournal.records {
+                if let backupFilename = record.backupFilename {
+                    try FileManager.default.copyItem(
+                        at: fixture.originalJournalURL.deletingLastPathComponent()
+                            .appendingPathComponent(backupFilename),
+                        to: laterDirectory.appendingPathComponent(backupFilename)
+                    )
+                }
+                if let appliedFilename = record.appliedFilename {
+                    try FileManager.default.copyItem(
+                        at: fixture.originalJournalURL.deletingLastPathComponent()
+                            .appendingPathComponent(appliedFilename),
+                        to: laterDirectory.appendingPathComponent(appliedFilename)
+                    )
+                }
+            }
+            let laterJournal = Test3105Journal(
+                schemaVersion: appliedJournal.schemaVersion,
+                transactionID: laterTransactionID,
+                projectID: project.id,
+                createdAt: appliedJournal.createdAt.addingTimeInterval(3600),
+                status: .restored,
+                records: appliedJournal.records,
+                createdDirectories: appliedJournal.createdDirectories
+            )
+            let encoder = PropertyListEncoder()
+            encoder.outputFormat = .binary
+            try encoder.encode(laterJournal).write(
+                to: laterDirectory.appendingPathComponent("journal.plist")
+            )
+
+            let currentBackups = directory.appendingPathComponent("WQBackups", isDirectory: true)
+            var adopted = false
+            do {
+                adopted = try WQPatchTransaction.adoptLegacy3105Transaction(
+                    project: project,
+                    containerRoots: [bundleID: fixture.containerRoot],
+                    legacyBackupRoot: fixture.legacyBackupRoot,
+                    backupRoot: currentBackups
+                )
+            } catch {
+                adopted = false
+            }
+            try check(
+                !adopted,
+                "an applied legacy journal is not resurrected after a later restored transaction"
+            )
+            try check(
+                try WQPatchTransaction.validatedActiveReceipt(
+                    projectID: project.id, backupRoot: currentBackups
+                ) == nil,
+                "rejected resurrection creates no active transaction"
+            )
+            try check(
+                try Data(contentsOf: fixture.target) == Data("legacy-patched".utf8)
+                    && Data(contentsOf: fixture.originalJournalURL) == fixture.journalData,
+                "rejected resurrection leaves the target and legacy journal untouched"
+            )
+        }
+    }
+
+    private static func testModifiedRestoreRollbackPreservesCurrentFiles() throws {
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("container", isDirectory: true)
+            let backups = directory.appendingPathComponent("backups", isDirectory: true)
+            let target = root.appendingPathComponent("Documents/changed.bin")
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data("original".utf8).write(to: target)
+            let project = makeProject(name: "Modified Restore Rollback", rules: [
+                makeRule(path: "Documents/changed.bin", replacement: Data("patched".utf8))
+            ])
+            _ = try WQPatchTransaction.apply(project: project, containerRoot: root, backupRoot: backups)
+            try Data("external".utf8).write(to: target, options: .atomic)
+
+            let firstPreviewToken = try restorePreviewToken(
+                project: project,
+                root: root,
+                backups: backups,
+                allowChangedTargets: true
+            )
+            try expectFailure("injected changed-target Restore failure propagates") {
+                try WQPatchTransaction.restore(
+                    projectID: project.id,
+                    containerRoot: root,
+                    backupRoot: backups,
+                    allowChangedTargets: true,
+                    previewToken: firstPreviewToken,
+                    beforeWrite: { _ in throw TestFailure.injected }
+                )
+            }
+            try check(
+                try Data(contentsOf: target) == Data("external".utf8),
+                "rollback restores the exact content that existed before a failed modified-target Restore"
+            )
+            let retryPreviewToken = try restorePreviewToken(
+                project: project,
+                root: root,
+                backups: backups,
+                allowChangedTargets: true
+            )
+            try WQPatchTransaction.restore(
+                projectID: project.id,
+                containerRoot: root,
+                backupRoot: backups,
+                allowChangedTargets: true,
+                previewToken: retryPreviewToken
+            )
+            try check(
+                try Data(contentsOf: target) == Data("original".utf8),
+                "confirmed modified-target Restore finally restores the authenticated original backup"
+            )
+        }
+    }
+
+    private static func testInterruptedModifiedRestoreRecoversSafely() throws {
+        try withTemporaryDirectory { directory in
+            let projectID = UUID(uuidString: "C6442076-A76C-4FA4-BB35-2323F03F9963")!
+            let root = directory.appendingPathComponent("container", isDirectory: true)
+            let backups = directory.appendingPathComponent("backups", isDirectory: true)
+            let target = root.appendingPathComponent("Documents/changed.bin")
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data("original".utf8).write(to: target)
+            let project = makeProject(id: projectID, name: "Interrupted Modified Restore", rules: [
+                makeRule(path: "Documents/changed.bin", replacement: Data("patched".utf8))
+            ])
+            _ = try WQPatchTransaction.apply(project: project, containerRoot: root, backupRoot: backups)
+            try Data("external".utf8).write(to: target, options: .atomic)
+            let crashPreviewToken = try restorePreviewToken(
+                project: project,
+                root: root,
+                backups: backups,
+                allowChangedTargets: true
+            )
+
+            let child = Process()
+            child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+            child.arguments = [
+                "--crash-during-modified-restore",
+                projectID.uuidString,
+                root.path,
+                backups.path,
+                crashPreviewToken
+            ]
+            try child.run()
+            child.waitUntilExit()
+            try check(
+                child.terminationReason == .exit && child.terminationStatus == 92,
+                "child process stopped after persisting the modified-target Restore journal"
+            )
+            try check(
+                try Data(contentsOf: target) == Data("external".utf8),
+                "interrupted Restore leaves the changed target intact before its first write"
+            )
+            let interruptedPreviewToken = try restorePreviewToken(
+                project: project,
+                root: root,
+                backups: backups,
+                allowChangedTargets: true
+            )
+            do {
+                try WQPatchTransaction.restore(
+                    projectID: project.id,
+                    containerRoot: root,
+                    backupRoot: backups,
+                    allowChangedTargets: true,
+                    previewToken: interruptedPreviewToken
+                )
+                throw TestFailure.assertion("recovering an interrupted Restore invalidates the previous preview")
+            } catch let error as WQPatchError {
+                guard case .stalePreview = error else {
+                    throw TestFailure.assertion("interrupted Restore recovery asks for a fresh preview")
+                }
+            }
+            let retryPreviewToken = try restorePreviewToken(
+                project: project,
+                root: root,
+                backups: backups,
+                allowChangedTargets: true
+            )
+            try WQPatchTransaction.restore(
+                projectID: project.id,
+                containerRoot: root,
+                backupRoot: backups,
+                allowChangedTargets: true,
+                previewToken: retryPreviewToken
+            )
+            try check(
+                try Data(contentsOf: target) == Data("original".utf8),
+                "retry recovers the authenticated snapshot and restores the original backup"
             )
         }
     }
@@ -3918,6 +6317,44 @@ private enum WQPatchTests {
         throw TestFailure.assertion("child process unexpectedly completed quarantined directory removal")
     }
 
+    private static func crashAfterLegacyMigrationJournalWrite(
+        packageURL: URL,
+        containerRoot: URL,
+        legacyBackupRoot: URL,
+        backupRoot: URL
+    ) throws {
+        let project = try WQPatchCodec.decode(Data(contentsOf: packageURL))
+#if WQPATCH_TESTING
+        WQPatchTransaction.testAfterLegacyMigrationJournalWrite = {
+            Darwin._exit(93)
+        }
+#endif
+        _ = try WQPatchTransaction.adoptLegacy3105Transaction(
+            project: project,
+            containerRoot: containerRoot,
+            legacyBackupRoot: legacyBackupRoot,
+            backupRoot: backupRoot
+        )
+        throw TestFailure.assertion("child process unexpectedly completed legacy migration")
+    }
+
+    private static func crashDuringModifiedRestore(
+        projectID: UUID,
+        containerRoot: URL,
+        backupRoot: URL,
+        previewToken: String
+    ) throws {
+        try WQPatchTransaction.restore(
+            projectID: projectID,
+            containerRoot: containerRoot,
+            backupRoot: backupRoot,
+            allowChangedTargets: true,
+            previewToken: previewToken,
+            beforeWrite: { _ in Darwin._exit(92) }
+        )
+        throw TestFailure.assertion("child process unexpectedly completed modified-target Restore")
+    }
+
     private static func testRestoreFailurePreservesBackups() throws {
         try withTemporaryDirectory { directory in
             let root = directory.appendingPathComponent("container", isDirectory: true)
@@ -4066,6 +6503,74 @@ private enum WQPatchTests {
         guard chmod(url.path, mode_t(0o600)) == 0 else {
             throw TestFailure.assertion("test journal permissions can be restricted")
         }
+    }
+
+    private static func restorePreviewToken(
+        project: WQPatchProject,
+        root: URL,
+        backups: URL,
+        allowChangedTargets: Bool
+    ) throws -> String {
+        let preview = try WQPatchTransaction.restorePreview(
+            project: project,
+            containerRoots: [bundleID: root],
+            backupRoots: [backups],
+            allowChangedTargets: allowChangedTargets
+        )
+        guard preview["canRestore"] as? Bool == true,
+              let token = preview["previewToken"] as? String,
+              !token.isEmpty else {
+            throw TestFailure.assertion("a restorable preview supplies a bound operation token")
+        }
+        return token
+    }
+
+    private static func filesystemInventory(roots: [URL]) throws -> [String: String] {
+        var inventory: [String: String] = [:]
+
+        func visit(_ url: URL) throws {
+            var info = stat()
+            guard url.path.withCString({ lstat($0, &info) }) == 0 else {
+                if errno == ENOENT { return }
+                throw TestFailure.assertion("filesystem inventory could not inspect \(url.path)")
+            }
+            let type = info.st_mode & mode_t(S_IFMT)
+            var entry = [
+                "type=\(type)",
+                "mode=\(info.st_mode & 0o7777)",
+                "device=\(info.st_dev)",
+                "inode=\(info.st_ino)",
+                "size=\(info.st_size)",
+                "mtime=\(info.st_mtimespec.tv_sec).\(info.st_mtimespec.tv_nsec)"
+            ]
+            if type == mode_t(S_IFREG) {
+                entry.append("digest=\(WQPatchCodec.digest(try Data(contentsOf: url)).base64EncodedString())")
+            } else if type == mode_t(S_IFLNK) {
+                entry.append("target=\(try FileManager.default.destinationOfSymbolicLink(atPath: url.path))")
+            } else if type == mode_t(S_IFDIR) {
+                for child in try FileManager.default.contentsOfDirectory(
+                    at: url,
+                    includingPropertiesForKeys: nil,
+                    options: []
+                ).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                    try visit(child)
+                }
+            }
+            inventory[url.standardizedFileURL.path] = entry.joined(separator: "|")
+        }
+
+        for root in roots {
+            var info = stat()
+            guard root.path.withCString({ lstat($0, &info) }) == 0 else {
+                if errno == ENOENT {
+                    inventory[root.standardizedFileURL.path] = "<absent>"
+                    continue
+                }
+                throw TestFailure.assertion("filesystem inventory could not inspect root \(root.path)")
+            }
+            try visit(root)
+        }
+        return inventory
     }
 
     private static func withTemporaryDirectory(_ body: (URL) throws -> Void) throws {

@@ -577,14 +577,13 @@ static NSString *wq_norm(NSString *path)
     return p;
 }
 
-// Whether the target can now be opened. Only a sandbox denial (EPERM) counts
-// as "the token didn't help": EACCES is ordinary file permissions (root-owned
-// system containers), which a token never changes.
+// A grant is verified only when the target can actually be opened. Permission
+// errors and every other failed open are not evidence of access.
 static BOOL wq_grant_opens(NSString *path)
 {
     int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd >= 0) { close(fd); return YES; }
-    return errno != EPERM;
+    return NO;
 }
 
 static BOOL wq_grant_unchecked(NSString *path);
