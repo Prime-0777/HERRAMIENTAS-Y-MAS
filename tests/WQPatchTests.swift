@@ -2677,7 +2677,7 @@ private enum WQPatchTests {
                 for record in journal.records where record.originalExisted {
                     guard let backupName = record.originalBackup,
                           let expectedDigest = record.originalDigest else {
-                        throw TestFailure.assert(
+                        throw TestFailure.assertion(
                             "\(scenario.name) has complete original backup metadata"
                         )
                     }
