@@ -216,7 +216,7 @@ class DeclaredTypeTests(unittest.TestCase):
         self.assertIn("createPatchWithContainer", main)
         self.assertIn("WQPatchCreateViewController", main)
         self.assertIn("createPatchWithBundleIDs", main)
-        self.assertIn("wq_patch_application_bundle_identifiers", main)
+        self.assertIn("wq_patch_application_target_map()", main)
         self.assertIn("tableView.allowsMultipleSelection = YES", main)
         self.assertIn('@"Project name"', main)
         self.assertIn('@"Author (optional)"', main)
@@ -242,6 +242,40 @@ class DeclaredTypeTests(unittest.TestCase):
             '[NSString stringWithFormat:@"%@\\n%@", path.lastPathComponent, targets]',
             main,
         )
+
+    def test_patch_import_uses_conditional_unlock_and_done_after_reload(self):
+        main = (ROOT / "main.m").read_text(encoding="utf-8")
+        flow_start = main.index("- (void)validateAndInstallImportedPatchAtPendingPath:")
+        flow_end = main.index("- (void)showPatchDetailsAtPath:", flow_start)
+        flow = main[flow_start:flow_end]
+        self.assertIn('if ([summary[@"isPasswordProtected"] boolValue])', flow)
+        self.assertIn('password:@"" packageID:summary[@"packageID"]', flow)
+        self.assertIn('wq_alert_controller(\n        WQVerbatim(@"Unlock")', flow)
+        self.assertIn('wq_alert_action(WQVerbatim(@"Unlock")', flow)
+        self.assertIn("unlock.enabled = NO", flow)
+        self.assertIn("WQPatchImportAuthentication", flow)
+        self.assertIn("[self promptToValidateImportedPatchAtPath:copy packageID:packageID]", flow)
+        self.assertIn('wq_alert_action(@"Cancel"', flow)
+        self.assertIn("if (authenticationFailure)", flow)
+        self.assertIn("[self reloadPatchesWithCompletion:", flow)
+        self.assertIn('wq_alert(self, WQVerbatim(@"Done")', flow)
+        self.assertIn(
+            "The package was installed successfully. You can open it from Installed.",
+            flow,
+        )
+        self.assertNotIn('@"Validate Patch"', flow)
+        self.assertLess(
+            flow.index("if (authenticationFailure)"),
+            flow.index(
+                "failed to remove rejected imported package",
+                flow.index("if (authenticationFailure)"),
+            ),
+        )
+
+        patch = (ROOT / "WQPatch.swift").read_text(encoding="utf-8")
+        self.assertIn("@objc(inspectPatchWithPath:error:)", patch)
+        self.assertIn('case .corruptedPackage: return "The patch package is corrupted."', patch)
+        self.assertIn('case .invalidPassword: return "The password is incorrect."', patch)
 
     def test_patch_rule_replacement_uses_rule_bound_transactions(self):
         main = (ROOT / "main.m").read_text(encoding="utf-8")

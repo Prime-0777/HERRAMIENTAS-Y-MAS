@@ -1168,6 +1168,29 @@ CGFloat wq_content_bottom_inset(UIViewController *vc)
     return MAX((CGFloat)0, covered - vc.view.safeAreaInsets.bottom) + kAir;
 }
 
+void wq_set_table_background_content(UITableView *table, UIView *content)
+{
+    static const NSInteger kContentTag = 0x57424743;   // "WBGC"
+    if (!wq_prism_enabled()) {
+        content.tag = kContentTag;
+        table.backgroundView = content;
+        return;
+    }
+
+    UIView *backdrop = table.backgroundView;
+    if (!backdrop || backdrop.tag == kContentTag) {
+        backdrop = wq_prism_background_view();
+        table.backgroundColor = UIColor.clearColor;
+        table.backgroundView = backdrop;
+    }
+    [[backdrop viewWithTag:kContentTag] removeFromSuperview];
+    if (!content) return;
+    content.tag = kContentTag;
+    content.frame = backdrop.bounds;
+    content.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [backdrop addSubview:content];
+}
+
 void wq_set_table_empty_state(UITableView *table, NSString *symbol, NSString *title, NSString *subtitle)
 {
     static const NSInteger kEmptyTag = 0x454d5054;   // "EMPT"

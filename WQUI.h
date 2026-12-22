@@ -56,6 +56,7 @@ static const NSInteger kWQBackActionItemTag = 0x4241434b;   // "BACK"
 // already account for, plus a little air. A bar at the top (iPad) or no bar
 // (classic design) needs only the air; a fixed inset left a wide empty band.
 CGFloat wq_content_bottom_inset(UIViewController *vc);
+void wq_set_table_background_content(UITableView *table, UIView *_Nullable content);
 void wq_set_table_empty_state(UITableView *table, NSString *_Nullable symbol, NSString *_Nullable title, NSString *_Nullable subtitle);
 UIAlertAction *wq_alert_action(NSString *title, UIAlertActionStyle style, void (^_Nullable handler)(UIAlertAction *));
 NSString *wq_size_text(unsigned long long size);

@@ -1620,3 +1620,11 @@
 "Checking App Groups…" = "Comprobando grupos de apps…";
 "Checking patch state…" = "Comprobando el estado del parche…";
 "Checking destination files…" = "Comprobando los archivos de destino…";
+"PROJECT" = "PROYECTO";
+"Application" = "Aplicación";
+"No matching patches" = "No hay parches que coincidan";
+"Estimated time" = "Tiempo estimado";
+"A few seconds to several minutes" = "De unos segundos a varios minutos";
+"Estimate only; actual time depends on file count, patch size and device." = "Es una estimación; el tiempo real depende del número de archivos, el tamaño del parche y el dispositivo.";
+"Leaving this blank creates a patch without a password." = "Si lo dejas vacío, se crea un parche sin contraseña.";
+"Installation state could not be inspected." = "No se pudo inspeccionar el estado de instalación.";

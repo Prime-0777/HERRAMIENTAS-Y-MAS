@@ -1620,3 +1620,11 @@
 "Checking App Groups…" = "正在检查 App Group…";
 "Checking patch state…" = "正在检查补丁状态…";
 "Checking destination files…" = "正在检查目标文件…";
+"PROJECT" = "PROJECT";
+"Application" = "Application";
+"No matching patches" = "No matching patches";
+"Estimated time" = "Estimated time";
+"A few seconds to several minutes" = "A few seconds to several minutes";
+"Estimate only; actual time depends on file count, patch size and device." = "Estimate only; actual time depends on file count, patch size and device.";
+"Leaving this blank creates a patch without a password." = "Leaving this blank creates a patch without a password.";
+"Installation state could not be inspected." = "Installation state could not be inspected.";
