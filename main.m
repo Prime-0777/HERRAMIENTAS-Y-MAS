@@ -48,6 +48,27 @@
 #import <objc/runtime.h>
 #import <sys/mount.h>
 
+@interface WQPatchCreateViewController : UITableViewController <UITextFieldDelegate>
+- (instancetype)initWithBundleIDs:(NSArray<NSString *> *)bundleIDs
+                     appGroupIDs:(NSArray<NSString *> *)appGroupIDs
+                     isPrivate:(BOOL)isPrivate
+                     completion:(void (^)(NSString *, NSString *, NSArray<NSString *> *, BOOL, NSString *))completion;
+- (instancetype)initWithBundleIDs:(NSArray<NSString *> *)bundleIDs
+                     appGroupIDs:(NSArray<NSString *> *)appGroupIDs
+                 selectedBundleIDs:(NSArray<NSString *> *)selectedBundleIDs
+                   sourceContainer:(NSString *)sourceContainer
+                   selectedPaths:(NSArray<NSString *> *)selectedPaths
+                        isPrivate:(BOOL)isPrivate
+                         completion:(void (^)(NSString *, NSString *, NSArray<NSString *> *, BOOL, NSString *))completion
+                    fileCompletion:(void (^)(NSString *, NSString *, NSString *, NSArray<NSString *> *, BOOL, NSString *))fileCompletion;
+@end
+
+@interface WQPatchOperationViewController : UIViewController
+- (instancetype)initWithTitle:(NSString *)title detail:(NSString *)detail;
+- (void)completeSuccess:(BOOL)success detail:(NSString *)detail;
+- (void)completeSuccess:(BOOL)success detail:(NSString *)detail retryAction:(dispatch_block_t)retryAction;
+@end
+
 static BOOL wq_looks_like_uuid(NSString *name)
 {
     return name.length == 36 && [[NSUUID alloc] initWithUUIDString:name] != nil;
@@ -10263,6 +10284,9 @@ static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void
 @end
 
 @interface WQInstalledViewController : UITableViewController <UIDocumentPickerDelegate, UISearchResultsUpdating>
+- (void)showPatchRulesAtPath:(NSString *)path source:(UIView *)source;
+- (void)askBundleAndPasswordFor:(NSString *)path restoring:(BOOL)restoring source:(UIView *)source;
+- (void)exportPatchAtPath:(NSString *)path source:(UIView *)source;
 @end
 
 static NSString *wq_installed_application_container_for_identifier(NSString *bundleID)
@@ -10631,21 +10655,6 @@ static NSArray<NSString *> *wq_patch_application_bundle_identifiers(void)
     [self.navigationController popViewControllerAnimated:YES];
 }
 
-@end
-
-@interface WQPatchCreateViewController : UITableViewController <UITextFieldDelegate>
-- (instancetype)initWithBundleIDs:(NSArray<NSString *> *)bundleIDs
-                     appGroupIDs:(NSArray<NSString *> *)appGroupIDs
-                     isPrivate:(BOOL)isPrivate
-                     completion:(void (^)(NSString *, NSString *, NSArray<NSString *> *, BOOL, NSString *))completion;
-- (instancetype)initWithBundleIDs:(NSArray<NSString *> *)bundleIDs
-                     appGroupIDs:(NSArray<NSString *> *)appGroupIDs
-                 selectedBundleIDs:(NSArray<NSString *> *)selectedBundleIDs
-                   sourceContainer:(NSString *)sourceContainer
-                   selectedPaths:(NSArray<NSString *> *)selectedPaths
-                        isPrivate:(BOOL)isPrivate
-                         completion:(void (^)(NSString *, NSString *, NSArray<NSString *> *, BOOL, NSString *))completion
-                    fileCompletion:(void (^)(NSString *, NSString *, NSString *, NSArray<NSString *> *, BOOL, NSString *))fileCompletion;
 @end
 
 @implementation WQPatchCreateViewController {
@@ -11405,7 +11414,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
         return cell;
     }
 
-    NSString *state = _status[@"state"] ?: @"unknown";
     BOOL canRestore = [_status[@"canRestore"] boolValue];
     NSArray *actions = canRestore
         ? @[@"Apply Patch", @"Restore Patch", @"Export .3105", @"Patch Files", @"Edit Workspace", @"Delete"]
@@ -11474,12 +11482,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
     }
 }
 
-@end
-
-@interface WQPatchOperationViewController : UIViewController
-- (instancetype)initWithTitle:(NSString *)title detail:(NSString *)detail;
-- (void)completeSuccess:(BOOL)success detail:(NSString *)detail;
-- (void)completeSuccess:(BOOL)success detail:(NSString *)detail retryAction:(dispatch_block_t)retryAction;
 @end
 
 @implementation WQPatchOperationViewController {
@@ -12096,17 +12098,14 @@ static void wq_present_patch_creation_alert(
 
 @interface WQInstalledViewController ()
 - (void)showPatchDetailsAtPath:(NSString *)path source:(UIView *)source;
-- (void)showPatchRulesAtPath:(NSString *)path source:(UIView *)source;
 - (void)promptToValidateImportedPatchAtPath:(NSString *)path;
 - (void)loadPatchRulesAtPath:(NSString *)path password:(NSString *)password source:(UIView *)source;
-- (void)askBundleAndPasswordFor:(NSString *)path restoring:(BOOL)restoring source:(UIView *)source;
 - (void)performPatchOperationAtPath:(NSString *)path
                           restoring:(BOOL)restoring
                            password:(NSString *)password
                        previewToken:(NSString *)previewToken
              allowChangedTargets:(BOOL)allowChangedTargets
                              source:(UIView *)source;
-- (void)exportPatchAtPath:(NSString *)path source:(UIView *)source;
 - (void)performPatchRuleOperationAtPath:(NSString *)path
                                    rule:(NSDictionary *)rule
                              restoring:(BOOL)restoring
