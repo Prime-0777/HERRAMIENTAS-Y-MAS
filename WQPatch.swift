@@ -152,12 +152,12 @@ struct WQPatchDirectory: Codable, Hashable {
     let relativePath: String
 }
 
-private struct WQPatchDirectoryIdentity: Codable, Equatable, Hashable {
+struct WQPatchDirectoryIdentity: Codable, Equatable, Hashable {
     let device: UInt64
     let inode: UInt64
 }
 
-private struct WQPatchFileIdentity: Codable, Equatable, Hashable {
+struct WQPatchFileIdentity: Codable, Equatable, Hashable {
     let device: UInt64
     let inode: UInt64
 }
@@ -2600,6 +2600,7 @@ enum WQPatchTransaction {
             restoreTrace("CONDITION FAIL: active journal not found")
             throw WQPatchError.restoreFailed
         }
+#if WQPATCH_TESTING
         let recordSummary = journal.records.map { record in
             let originalMode = record.originalMode.map { String($0) } ?? "nil"
             return "\(record.relativePath):original=\(record.originalExisted):replacementMode=\(record.replacementMode):originalMode=\(originalMode)"
@@ -2613,7 +2614,6 @@ enum WQPatchTransaction {
         let pendingTargetSummary = journal.pendingDirectoryTarget.map {
             "\($0.bundleID):\($0.relativePath)"
         } ?? "nil"
-#if WQPATCH_TESTING
         let journalTraceMessage: String = [
             "JOURNAL: schema=\(journal.schemaVersion) status=\(journal.status)",
             "project=\(journal.projectID) transaction=\(journal.transactionID)",
@@ -3873,6 +3873,7 @@ enum WQPatchTransaction {
                     legacySource: true,
                     pendingDirectoryTarget: nil
                 )
+                try ensureJournalIntegrityKeyExists()
                 try writeJournal(&journal, to: staging.appendingPathComponent(journalName))
 #if WQPATCH_TESTING
                 testAfterLegacyMigrationJournalWrite?()
@@ -6571,7 +6572,7 @@ enum WQPatchTransaction {
     }
 }
 
-private enum SecurePatchFileSystem {
+enum SecurePatchFileSystem {
     struct FileSnapshot: Equatable {
         let data: Data
         let mode: UInt16

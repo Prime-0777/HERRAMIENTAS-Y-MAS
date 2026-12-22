@@ -1324,8 +1324,8 @@ private enum WQPatchTests {
                 projectID: project.id,
                 containerRoots: roots,
                 backupRoot: backups,
-                previewToken: preview["previewToken"] as? String,
-                allowChangedTargets: false
+                allowChangedTargets: false,
+                previewToken: preview["previewToken"] as? String
             )
             for (index, bundleID) in bundleIDs.enumerated() {
                 let restored = try Data(
@@ -4203,8 +4203,10 @@ private enum WQPatchTests {
             WQPatchTransaction.testBeforeDirectoryRename = { parentFD, sourceName, _ in
                 guard !substituted else { return }
                 let held = ".held-\(UUID().uuidString)"
-                let heldResult = sourceName.withCString {
-                    held.withCString { renameat(parentFD, $0, parentFD, $1) }
+                let heldResult = sourceName.withCString { source in
+                    held.withCString { destination in
+                        renameat(parentFD, source, parentFD, destination)
+                    }
                 }
                 guard heldResult == 0 else { return }
                 guard sourceName.withCString({ mkdirat(parentFD, $0, mode_t(0o700)) }) == 0 else {
@@ -6336,7 +6338,9 @@ private enum WQPatchTests {
 #endif
         _ = try WQPatchTransaction.adoptLegacy3105Transaction(
             project: project,
-            containerRoot: containerRoot,
+            containerRoots: Dictionary(
+                uniqueKeysWithValues: project.allBundleIdentifiers.map { ($0, containerRoot) }
+            ),
             legacyBackupRoot: legacyBackupRoot,
             backupRoot: backupRoot
         )
