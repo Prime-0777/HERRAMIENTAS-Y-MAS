@@ -1693,7 +1693,7 @@ private enum WQPatchTests {
                     backupRoot: backups
                 )
             }
-            let appGroupID = "group.com.example.shared"
+            let appGroupID = "systemgroup.com.example.shared"
             let appGroupProject = makeMultiBundleProject(
                 name: "Unsupported app group",
                 bundleIDs: [appGroupID]
