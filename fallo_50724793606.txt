@@ -1,0 +1,478 @@
+﻿Clean-checkout tests and iOS build	Set up job	∩╗┐2026-12-21T03:58:53.1907870Z Current runner version: '2.338.2'
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1928320Z ##[group]Runner Image Provisioner
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1928910Z Hosted Compute Agent
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1929290Z Version: 20261207.648
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1930880Z Commit: 28fb6ac5947595b6550f32bd231881ac121b6eb5
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1932560Z Build Date: 2026-12-07T12:11:09Z
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1933890Z Worker ID: {c1fe5376-98b0-4f78-abd0-64842c71b678}
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1935030Z Region: westus
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1935490Z Cloud: MacCloud
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1935910Z ##[endgroup]
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1940540Z ##[group]Operating System
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1941940Z macOS
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1943060Z 15.8.3
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1943620Z 24H241
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1944020Z ##[endgroup]
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1945240Z ##[group]Runner Image
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1945800Z Image: macos-15-arm64
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1946220Z Version: 20261215.0602.1
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1947870Z Included Software: https://github.com/actions/runner-images/blob/macos-15-arm64/20261215.0602/images/macos/macos-15-arm64-Readme.md
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1949140Z Image Release: https://github.com/actions/runner-images/releases/tag/macos-15-arm64%2F20261215.0602
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1950180Z ##[endgroup]
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1951430Z ##[group]GITHUB_TOKEN Permissions
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1953320Z Contents: read
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1954030Z Metadata: read
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1954400Z ##[endgroup]
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1957220Z Secret source: Actions
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1958240Z Cache mode: write
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.1959820Z Prepare workflow directory
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.2286130Z Prepare all required actions
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.2343710Z Getting action download info
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.5938640Z Download action repository 'actions/checkout@v4' (SHA:11d5960a326750d5838078e36cf38b85af677262)
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.8288910Z Download action repository 'actions/setup-python@v5' (SHA:a26af69be951a213d495a4c3e4e4022e16d87065)
+Clean-checkout tests and iOS build	Set up job	2026-12-21T03:58:53.9821280Z Complete job name: Clean-checkout tests and iOS build
+Clean-checkout tests and iOS build	Checkout clean source	∩╗┐2026-12-21T03:58:54.0384190Z ##[group]Run actions/checkout@v4
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.0384770Z with:
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.0385190Z   repository: Prime-0777/HERRAMIENTAS-Y-MAS
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.0388040Z   token: ***
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.0388410Z   ssh-strict: true
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.0388760Z   ssh-user: git
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.0389090Z   persist-credentials: true
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.0389530Z   clean: true
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.0389870Z   sparse-checkout-cone-mode: true
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.0390330Z   fetch-depth: 1
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.0390650Z   fetch-tags: false
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.0390970Z   show-progress: true
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.0391290Z   lfs: false
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.0391600Z   submodules: false
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.0392000Z   set-safe-directory: true
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.0392390Z   allow-unsafe-pr-checkout: false
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.0392970Z ##[endgroup]
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.3876650Z Syncing repository: Prime-0777/HERRAMIENTAS-Y-MAS
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.3878110Z ##[group]Getting Git version info
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.3878910Z Working directory is '/Users/runner/work/HERRAMIENTAS-Y-MAS/HERRAMIENTAS-Y-MAS'
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.3879880Z [command]/opt/homebrew/bin/git version
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4118070Z git version 2.56.1
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4142860Z ##[endgroup]
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4150120Z Copying '/Users/runner/.gitconfig' to '/Users/runner/work/_temp/b3326c21-c53f-41aa-aabc-9eb4680c58cb/.gitconfig'
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4157140Z Temporarily overriding HOME='/Users/runner/work/_temp/b3326c21-c53f-41aa-aabc-9eb4680c58cb' before making global git config changes
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4158250Z Adding repository directory to the temporary git global config as a safe directory
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4160590Z [command]/opt/homebrew/bin/git config --global --add safe.directory /Users/runner/work/HERRAMIENTAS-Y-MAS/HERRAMIENTAS-Y-MAS
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4260430Z Deleting the contents of '/Users/runner/work/HERRAMIENTAS-Y-MAS/HERRAMIENTAS-Y-MAS'
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4263250Z ##[group]Initializing the repository
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4266840Z [command]/opt/homebrew/bin/git init /Users/runner/work/HERRAMIENTAS-Y-MAS/HERRAMIENTAS-Y-MAS
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4447610Z hint: Using 'master' as the name for the initial branch. This default branch name
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4449780Z hint: will change to "main" in Git 3.0. To configure the initial branch name
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4450830Z hint: to use in all of your new repositories, which will suppress this warning,
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4451450Z hint: call:
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4451790Z hint:
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4452250Z hint: 	git config --global init.defaultBranch <name>
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4452770Z hint:
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4453300Z hint: Names commonly chosen instead of 'master' are 'main', 'trunk' and
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4454130Z hint: 'development'. The just-created branch can be renamed via this command:
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4454760Z hint:
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4455120Z hint: 	git branch -m <name>
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4455550Z hint:
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4456010Z hint: Disable this message with "git config set advice.defaultBranchName false"
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4462120Z Initialized empty Git repository in /Users/runner/work/HERRAMIENTAS-Y-MAS/HERRAMIENTAS-Y-MAS/.git/
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4468790Z [command]/opt/homebrew/bin/git remote add origin https://github.com/Prime-0777/HERRAMIENTAS-Y-MAS
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4545110Z ##[endgroup]
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4545780Z ##[group]Disabling automatic garbage collection
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4547980Z [command]/opt/homebrew/bin/git config --local gc.auto 0
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4611220Z ##[endgroup]
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4611940Z ##[group]Setting up auth
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4615600Z [command]/opt/homebrew/bin/git config --local --name-only --get-regexp core\.sshCommand
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.4691460Z [command]/opt/homebrew/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.5619820Z [command]/opt/homebrew/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.5678930Z [command]/opt/homebrew/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.6446750Z [command]/opt/homebrew/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.6512530Z [command]/opt/homebrew/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.7253600Z [command]/opt/homebrew/bin/git config --local http.https://github.com/.extraheader AUTHORIZATION: basic ***
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.7307870Z ##[endgroup]
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.7308670Z ##[group]Fetching the repository
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:54.7313540Z [command]/opt/homebrew/bin/git -c protocol.version=2 fetch --no-tags --prune --no-recurse-submodules --depth=1 origin +f8d43070be25a9239b7b0fffc7fb262b26cd489d:refs/remotes/origin/main
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:55.3101870Z From https://github.com/Prime-0777/HERRAMIENTAS-Y-MAS
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:55.3103570Z  * [new ref]         f8d43070be25a9239b7b0fffc7fb262b26cd489d -> origin/main
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:55.3106510Z ##[endgroup]
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:55.3107870Z ##[group]Determining the checkout info
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:55.3108980Z ##[endgroup]
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:55.3109810Z [command]/opt/homebrew/bin/git sparse-checkout disable
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:55.3185930Z [command]/opt/homebrew/bin/git config --local --unset-all extensions.worktreeConfig
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:55.3249850Z ##[group]Checking out the ref
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:55.3257510Z [command]/opt/homebrew/bin/git checkout --progress --force -B main refs/remotes/origin/main
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:55.4572740Z Switched to a new branch 'main'
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:55.4585560Z branch 'main' set up to track 'origin/main'.
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:55.4592730Z ##[endgroup]
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:55.4707920Z [command]/opt/homebrew/bin/git log -1 --format=%H
+Clean-checkout tests and iOS build	Checkout clean source	2026-12-21T03:58:55.4829800Z f8d43070be25a9239b7b0fffc7fb262b26cd489d
+Clean-checkout tests and iOS build	Set up Python	∩╗┐2026-12-21T03:58:55.5262300Z ##[group]Run actions/setup-python@v5
+Clean-checkout tests and iOS build	Set up Python	2026-12-21T03:58:55.5263290Z with:
+Clean-checkout tests and iOS build	Set up Python	2026-12-21T03:58:55.5263900Z   python-version: 3.12
+Clean-checkout tests and iOS build	Set up Python	2026-12-21T03:58:55.5264590Z   check-latest: false
+Clean-checkout tests and iOS build	Set up Python	2026-12-21T03:58:55.5271760Z   token: ***
+Clean-checkout tests and iOS build	Set up Python	2026-12-21T03:58:55.5272490Z   update-environment: true
+Clean-checkout tests and iOS build	Set up Python	2026-12-21T03:58:55.5289490Z   allow-prereleases: false
+Clean-checkout tests and iOS build	Set up Python	2026-12-21T03:58:55.5290330Z   freethreaded: false
+Clean-checkout tests and iOS build	Set up Python	2026-12-21T03:58:55.5290980Z ##[endgroup]
+Clean-checkout tests and iOS build	Set up Python	2026-12-21T03:58:55.6826770Z ##[group]Installed versions
+Clean-checkout tests and iOS build	Set up Python	2026-12-21T03:58:55.6905310Z (node:1286) [DEP0040] DeprecationWarning: The `punycode` module is deprecated. Please use a userland alternative instead.
+Clean-checkout tests and iOS build	Set up Python	2026-12-21T03:58:55.6907650Z Successfully set up CPython (3.12.10)
+Clean-checkout tests and iOS build	Set up Python	2026-12-21T03:58:55.6909080Z (Use `node --trace-deprecation ...` to show where the warning was created)
+Clean-checkout tests and iOS build	Set up Python	2026-12-21T03:58:55.6911260Z ##[endgroup]
+Clean-checkout tests and iOS build	Select and report Apple toolchain	∩╗┐2026-12-21T03:58:55.7017810Z ##[group]Run set -euo pipefail
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:55.7018770Z ^[[36;1mset -euo pipefail^[[0m
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:55.7019690Z ^[[36;1mDEVELOPER_DIR="$(xcode-select -p)"^[[0m
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:55.7020600Z ^[[36;1mcase "$DEVELOPER_DIR" in^[[0m
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:55.7021490Z ^[[36;1m  */Xcode*.app/Contents/Developer) ;;^[[0m
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:55.7022260Z ^[[36;1m  *)^[[0m
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:55.7023350Z ^[[36;1m    echo "xcode-select points to '$DEVELOPER_DIR', not a full Xcode installation" >&2^[[0m
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:55.7024520Z ^[[36;1m    exit 1^[[0m
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:55.7025200Z ^[[36;1m    ;;^[[0m
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:55.7025760Z ^[[36;1mesac^[[0m
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:55.7026430Z ^[[36;1mxcodebuild -version^[[0m
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:55.7027200Z ^[[36;1mswift --version^[[0m
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:55.7028190Z ^[[36;1mecho "iPhoneOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"^[[0m
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:55.7029610Z ^[[36;1mecho "macOS SDK: $(xcrun --sdk macosx --show-sdk-version)"^[[0m
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:55.7030780Z ^[[36;1mpython --version^[[0m
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:55.7031540Z ^[[36;1mxcrun --find clang^[[0m
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:55.7032520Z ^[[36;1mfor tool in perl zip unzip plutil; do command -v "$tool"; done^[[0m
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:55.7090580Z shell: /bin/bash --noprofile --norc -e -o pipefail {0}
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:55.7091630Z env:
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:55.7092500Z   pythonLocation: /Users/runner/hostedtoolcache/Python/3.12.10/arm64
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:55.7094080Z   PKG_CONFIG_PATH: /Users/runner/hostedtoolcache/Python/3.12.10/arm64/lib/pkgconfig
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:55.7095470Z   Python_ROOT_DIR: /Users/runner/hostedtoolcache/Python/3.12.10/arm64
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:55.7096770Z   Python2_ROOT_DIR: /Users/runner/hostedtoolcache/Python/3.12.10/arm64
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:55.7098100Z   Python3_ROOT_DIR: /Users/runner/hostedtoolcache/Python/3.12.10/arm64
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:55.7099150Z ##[endgroup]
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:55.8545810Z Xcode 16.4
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:55.8553700Z Build version 16F6
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:58.1052930Z Apple Swift version 6.1.2 (swiftlang-6.1.2.1.2 clang-1700.0.13.5)
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:58.1053860Z Target: arm64-apple-macosx15.0
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:59.2225720Z iPhoneOS SDK: 18.5
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:59.5975340Z macOS SDK: 15.5
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:58:59.7076130Z Python 3.12.10
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:59:00.0609270Z /Applications/Xcode_16.4.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:59:00.0610540Z /opt/homebrew/bin/perl
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:59:00.0614990Z /usr/bin/zip
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:59:00.0618390Z /usr/bin/unzip
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:59:00.0623200Z /usr/bin/plutil
+Clean-checkout tests and iOS build	Select and report Apple toolchain	2026-12-21T03:59:00.0629130Z swift-driver version: 1.120.5 
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	∩╗┐2026-12-21T03:59:00.0689260Z ##[group]Run set -euo pipefail
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0689710Z ^[[36;1mset -euo pipefail^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0690040Z ^[[36;1mrequired=(^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0690350Z ^[[36;1m  WQWallpaperLabManager.swift^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0690870Z ^[[36;1m  WallpaperLabModels.swift^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0691190Z ^[[36;1m  WallpaperLabService.swift^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0691560Z ^[[36;1m  WallpaperInstaller.swift^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0691960Z ^[[36;1m  exploit/wallpaper_zip.c^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0692380Z ^[[36;1m  exploit/wallpaper_zip.h^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0693920Z ^[[36;1m  tests/WallpaperLabTests.swift^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0694280Z ^[[36;1m  SecureZIPArchive.swift^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0694600Z ^[[36;1m)^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0694940Z ^[[36;1mfor path in "${required[@]}"; do^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0695440Z ^[[36;1m  test -s "$path" || { echo "missing or empty dependency: $path" >&2; exit 1; }^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0695840Z ^[[36;1mdone^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0696340Z ^[[36;1mgrep -Fq 'int wallpaper_zip_extract_entry(' exploit/wallpaper_zip.h^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0697090Z ^[[36;1mgrep -Fq 'int wallpaper_zip_extract_entry(' exploit/wallpaper_zip.c^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0715730Z ^[[36;1mgrep -Fq '@_silgen_name("wallpaper_zip_extract_entry")' SecureZIPArchive.swift^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0716580Z ^[[36;1mgrep -Fq 'tests/WallpaperLabTests.swift' tests/run_all_tests.sh^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0717130Z ^[[36;1mgrep -Fq 'WQFiles-Swift.h' build.sh^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0717580Z ^[[36;1mif grep -Fq 'tests/WallpaperLabTests.swift' build.sh; then^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0718200Z ^[[36;1m  echo "WallpaperLab runtime tests must not be an application source" >&2^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0718720Z ^[[36;1m  exit 1^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0719000Z ^[[36;1mfi^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0719380Z ^[[36;1mgrep -Fq 'WallpaperLabModels.swift' build.sh^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0719770Z ^[[36;1mgrep -Fq 'WallpaperLabService.swift' build.sh^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0720200Z ^[[36;1mgrep -Fq 'WallpaperInstaller.swift' build.sh^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0720650Z ^[[36;1mgrep -Fq 'WQWallpaperLabManager.swift' build.sh^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0721140Z ^[[36;1mgrep -Fq 'exploit/wallpaper_zip.c' build.sh^[[0m
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0770090Z shell: /bin/bash --noprofile --norc -e -o pipefail {0}
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0770420Z env:
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0770740Z   pythonLocation: /Users/runner/hostedtoolcache/Python/3.12.10/arm64
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0771180Z   PKG_CONFIG_PATH: /Users/runner/hostedtoolcache/Python/3.12.10/arm64/lib/pkgconfig
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0771590Z   Python_ROOT_DIR: /Users/runner/hostedtoolcache/Python/3.12.10/arm64
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0771980Z   Python2_ROOT_DIR: /Users/runner/hostedtoolcache/Python/3.12.10/arm64
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0772450Z   Python3_ROOT_DIR: /Users/runner/hostedtoolcache/Python/3.12.10/arm64
+Clean-checkout tests and iOS build	Verify clean-checkout dependencies	2026-12-21T03:59:00.0772780Z ##[endgroup]
+Clean-checkout tests and iOS build	Run Python tests	∩╗┐2026-12-21T03:59:00.1301710Z ##[group]Run python -m unittest discover -s tests -p 'test_*.py' -v
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:00.1302180Z ^[[36;1mpython -m unittest discover -s tests -p 'test_*.py' -v^[[0m
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:00.1330910Z shell: /bin/bash -e {0}
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:00.1331210Z env:
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:00.1331460Z   pythonLocation: /Users/runner/hostedtoolcache/Python/3.12.10/arm64
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:00.1331890Z   PKG_CONFIG_PATH: /Users/runner/hostedtoolcache/Python/3.12.10/arm64/lib/pkgconfig
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:00.1332290Z   Python_ROOT_DIR: /Users/runner/hostedtoolcache/Python/3.12.10/arm64
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:00.1332680Z   Python2_ROOT_DIR: /Users/runner/hostedtoolcache/Python/3.12.10/arm64
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:00.1333050Z   Python3_ROOT_DIR: /Users/runner/hostedtoolcache/Python/3.12.10/arm64
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:00.1333390Z ##[endgroup]
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:00.4121700Z test_3105pass_requires_the_real_protected_3105_codec (test_build.DeclaredTypeTests.test_3105pass_requires_the_real_protected_3105_codec) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:00.4125930Z test_apple_workflow_runs_clean_checkout_validation_without_distribution (test_build.DeclaredTypeTests.test_apple_workflow_runs_clean_checkout_validation_without_distribution) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:00.4127440Z test_application_build_includes_integrated_swift_and_c_sources (test_build.DeclaredTypeTests.test_application_build_includes_integrated_swift_and_c_sources) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:00.4139620Z test_apps_manager_backups_are_imported_as_zip (test_build.DeclaredTypeTests.test_apps_manager_backups_are_imported_as_zip) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:00.4142640Z test_clean_checkout_has_required_wallpaper_sources_and_separate_tests (test_build.DeclaredTypeTests.test_clean_checkout_has_required_wallpaper_sources_and_separate_tests) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:00.4146580Z test_directory_only_transactions_have_recoverable_journal_targets (test_build.DeclaredTypeTests.test_directory_only_transactions_have_recoverable_journal_targets) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:00.4185690Z test_installed_tab_and_patch_runtime_suite_are_wired (test_build.DeclaredTypeTests.test_installed_tab_and_patch_runtime_suite_are_wired) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:00.4193020Z test_journal_v5_authenticates_directory_ownership (test_build.DeclaredTypeTests.test_journal_v5_authenticates_directory_ownership) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:00.4196240Z test_patch_package_types_are_declared (test_build.DeclaredTypeTests.test_patch_package_types_are_declared) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:00.4200170Z test_patch_restore_rejects_incomplete_or_corrupt_journals (test_build.DeclaredTypeTests.test_patch_restore_rejects_incomplete_or_corrupt_journals) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:00.4214000Z test_patch_rule_replacement_uses_rule_bound_transactions (test_build.DeclaredTypeTests.test_patch_rule_replacement_uses_rule_bound_transactions) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:00.4233420Z test_wallpaperlab_ui_calls_real_services_with_exclusion (test_build.DeclaredTypeTests.test_wallpaperlab_ui_calls_real_services_with_exclusion) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:00.4238520Z test_workspace_snapshot_updates_file_digests (test_build.DeclaredTypeTests.test_workspace_snapshot_updates_file_digests) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:01.4050090Z test_compiles_for_the_info_plist_minimum_os (test_build.StagedBuildTests.test_compiles_for_the_info_plist_minimum_os) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:01.7285950Z test_default_output_stays_in_project (test_build.StagedBuildTests.test_default_output_stays_in_project) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:02.0322130Z test_executable_preflight_runner_runs (test_build.StagedBuildTests.test_executable_preflight_runner_runs) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:02.6983580Z test_explicit_skip_bypasses_preflight_with_warning (test_build.StagedBuildTests.test_explicit_skip_bypasses_preflight_with_warning) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:02.8175280Z test_failed_stamp_fails_without_an_ipa (test_build.StagedBuildTests.test_failed_stamp_fails_without_an_ipa) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:02.8330400Z test_failing_preflight_runner_blocks_build (test_build.StagedBuildTests.test_failing_preflight_runner_blocks_build) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:02.8467680Z test_missing_preflight_runner_fails_closed (test_build.StagedBuildTests.test_missing_preflight_runner_fails_closed) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:03.0116720Z test_missing_shortcuts_metadata_fails_the_build (test_build.StagedBuildTests.test_missing_shortcuts_metadata_fails_the_build) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:03.8571640Z test_missing_signed_app_group_preserves_existing_final_ipa (test_build.StagedBuildTests.test_missing_signed_app_group_preserves_existing_final_ipa) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:03.9273820Z test_missing_swift_bridge_header_fails_the_build (test_build.StagedBuildTests.test_missing_swift_bridge_header_fails_the_build) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:04.0151340Z test_missing_swift_module_fails_the_build (test_build.StagedBuildTests.test_missing_swift_module_fails_the_build) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:04.3702650Z test_non_executable_preflight_runner_still_runs (test_build.StagedBuildTests.test_non_executable_preflight_runner_still_runs) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:05.2452850Z test_older_sdk_is_stamped_27_keeping_ios_15 (test_build.StagedBuildTests.test_older_sdk_is_stamped_27_keeping_ios_15) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:05.2808820Z test_partial_signing_configuration_fails_without_creating_ipa (test_build.StagedBuildTests.test_partial_signing_configuration_fails_without_creating_ipa) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:07.9506700Z test_sdk_27_0_is_stamped_too (test_build.StagedBuildTests.test_sdk_27_0_is_stamped_too) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:13.4355950Z test_sdk_27_1_and_later_are_left_alone (test_build.StagedBuildTests.test_sdk_27_1_and_later_are_left_alone) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:13.7069880Z test_shortcuts_metadata_without_the_actions_fails_the_build (test_build.StagedBuildTests.test_shortcuts_metadata_without_the_actions_fails_the_build) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:14.7821050Z test_stamp_that_did_not_take_is_caught_by_validation (test_build.StagedBuildTests.test_stamp_that_did_not_take_is_caught_by_validation) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:15.7502910Z test_success_publishes_only_a_validated_zip (test_build.StagedBuildTests.test_success_publishes_only_a_validated_zip) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:16.1860220Z test_unreadable_linked_sdk_fails_without_an_ipa (test_build.StagedBuildTests.test_unreadable_linked_sdk_fails_without_an_ipa) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:16.5732070Z test_validation_only_retains_validated_app_without_creating_ipa (test_build.StagedBuildTests.test_validation_only_retains_validated_app_without_creating_ipa) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:17.0624880Z test_zip_failure_preserves_existing_final_ipa_and_cleans_siblings (test_build.StagedBuildTests.test_zip_failure_preserves_existing_final_ipa_and_cleans_siblings) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:17.0629820Z test_bundle_and_build_declare_localizations (test_localization.LocalizationTests.test_bundle_and_build_declare_localizations) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:17.0727080Z test_critical_ui_terms_are_translated (test_localization.LocalizationTests.test_critical_ui_terms_are_translated) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:17.0728420Z test_dialog_helpers_use_keys (test_localization.LocalizationTests.test_dialog_helpers_use_keys)
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:17.1785830Z Alert helpers localize their arguments, so those must be keys too. ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:17.9419030Z test_every_language_matches_english (test_localization.LocalizationTests.test_every_language_matches_english) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:17.9620060Z test_language_tables_have_identical_keys (test_localization.LocalizationTests.test_language_tables_have_identical_keys) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:17.9621550Z test_localized_lookup_honors_verbatim (test_localization.LocalizationTests.test_localized_lookup_honors_verbatim) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:17.9740390Z test_patch_actions_have_spanish_translations (test_localization.LocalizationTests.test_patch_actions_have_spanish_translations) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:17.9841950Z test_placeholders_are_preserved (test_localization.LocalizationTests.test_placeholders_are_preserved) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:18.0185120Z test_plist_date_and_data_actions_stay_distinct (test_localization.LocalizationTests.test_plist_date_and_data_actions_stay_distinct) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:18.0324300Z test_plural_suffixes_are_not_localized_as_placeholders (test_localization.LocalizationTests.test_plural_suffixes_are_not_localized_as_placeholders) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:18.4108910Z test_reviewed_backup_and_crash_messages_have_translations (test_localization.LocalizationTests.test_reviewed_backup_and_crash_messages_have_translations) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:18.4109850Z test_runtime_label_arrays_use_keys (test_localization.LocalizationTests.test_runtime_label_arrays_use_keys)
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:18.4235180Z Arrays whose members reach WQLocalized at run time must hold keys. ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:19.0749730Z test_shortcuts_metadata_keys (test_localization.LocalizationTests.test_shortcuts_metadata_keys) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:19.0850780Z test_strings_used_in_code_are_in_the_tables (test_localization.LocalizationTests.test_strings_used_in_code_are_in_the_tables)
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:19.1053300Z A text passed to WQLocalizedΓÇª that is in no table shows in English everywhere. ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:19.1355300Z test_unused_restore_keys_are_removed (test_localization.LocalizationTests.test_unused_restore_keys_are_removed) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:19.1384560Z test_catalog_policy_is_explicitly_15_0 (test_release_policy.ReleasePolicyTests.test_catalog_policy_is_explicitly_15_0) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:19.1385730Z test_hotdog_entitlements_keep_the_group_and_add_siri (test_release_policy.ReleasePolicyTests.test_hotdog_entitlements_keep_the_group_and_add_siri) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:19.1386780Z test_info_plist_declares_documented_ios_15_minimum (test_release_policy.ReleasePolicyTests.test_info_plist_declares_documented_ios_15_minimum) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:19.1389120Z test_ipad_declares_all_orientations (test_release_policy.ReleasePolicyTests.test_ipad_declares_all_orientations) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:19.1390850Z test_launch_gate_admits_ios_15 (test_release_policy.ReleasePolicyTests.test_launch_gate_admits_ios_15) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:19.1391670Z test_signing_requests_app_group_but_not_signer_owned_identifier (test_release_policy.ReleasePolicyTests.test_signing_requests_app_group_but_not_signer_owned_identifier) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:21.0430080Z test_navigation_does_not_cancel_scans (test_scan_lifecycle.ScanLifecycleTests.test_navigation_does_not_cancel_scans) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:21.0436910Z test_builds_minimal_profile_authorized_entitlements (test_signing_entitlements.SigningEntitlementTests.test_builds_minimal_profile_authorized_entitlements) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:21.1014730Z test_cli_writes_profile_authorized_entitlement_plist (test_signing_entitlements.SigningEntitlementTests.test_cli_writes_profile_authorized_entitlement_plist) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:21.1016730Z test_rejects_certificate_not_in_profile (test_signing_entitlements.SigningEntitlementTests.test_rejects_certificate_not_in_profile) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:21.1017660Z test_rejects_expired_profile (test_signing_entitlements.SigningEntitlementTests.test_rejects_expired_profile) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:21.1018520Z test_rejects_inconsistent_profile_team_identifiers (test_signing_entitlements.SigningEntitlementTests.test_rejects_inconsistent_profile_team_identifiers) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:21.1019600Z test_rejects_profile_for_another_bundle_identifier (test_signing_entitlements.SigningEntitlementTests.test_rejects_profile_for_another_bundle_identifier) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:21.1020600Z test_rejects_profile_without_the_required_app_group (test_signing_entitlements.SigningEntitlementTests.test_rejects_profile_without_the_required_app_group) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:21.1021770Z test_rejects_requested_entitlements_not_authorized_by_profile (test_signing_entitlements.SigningEntitlementTests.test_rejects_requested_entitlements_not_authorized_by_profile) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:21.1047090Z test_existing_description_is_preserved_when_notes_are_omitted (test_update_source.UpdateSourceTests.test_existing_description_is_preserved_when_notes_are_omitted) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:21.1067920Z test_flush_failure_reports_the_real_error_and_cleans_up (test_update_source.UpdateSourceTests.test_flush_failure_reports_the_real_error_and_cleans_up) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:21.1074430Z test_invalid_zip_member_is_rejected (test_update_source.UpdateSourceTests.test_invalid_zip_member_is_rejected) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:21.1080600Z test_malformed_xml_info_plist_is_a_clean_value_error (test_update_source.UpdateSourceTests.test_malformed_xml_info_plist_is_a_clean_value_error) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:21.1098190Z test_matching_ipa_succeeds_and_uses_embedded_minimum_os (test_update_source.UpdateSourceTests.test_matching_ipa_succeeds_and_uses_embedded_minimum_os) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:21.1104150Z test_missing_ipa_is_rejected_before_catalog_write (test_update_source.UpdateSourceTests.test_missing_ipa_is_rejected_before_catalog_write) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:21.1139330Z test_rejects_identity_version_build_and_policy_mismatches_without_mutation (test_update_source.UpdateSourceTests.test_rejects_identity_version_build_and_policy_mismatches_without_mutation) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:21.1154970Z test_rejects_missing_and_malformed_ipas_without_mutation (test_update_source.UpdateSourceTests.test_rejects_missing_and_malformed_ipas_without_mutation) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:21.1170190Z test_replace_failure_preserves_catalog_and_cleans_temporary_sibling (test_update_source.UpdateSourceTests.test_replace_failure_preserves_catalog_and_cleans_temporary_sibling) ... ok
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:21.1170930Z 
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:21.1171290Z ----------------------------------------------------------------------
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:21.1171660Z Ran 74 tests in 20.695s
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:21.1171780Z 
+Clean-checkout tests and iOS build	Run Python tests	2026-12-21T03:59:21.1171910Z OK
+Clean-checkout tests and iOS build	Run browser UI regressions	∩╗┐2026-12-21T03:59:21.1442050Z ##[group]Run python tests/browser_ui_regressions.py
+Clean-checkout tests and iOS build	Run browser UI regressions	2026-12-21T03:59:21.1442510Z ^[[36;1mpython tests/browser_ui_regressions.py^[[0m
+Clean-checkout tests and iOS build	Run browser UI regressions	2026-12-21T03:59:21.1483830Z shell: /bin/bash -e {0}
+Clean-checkout tests and iOS build	Run browser UI regressions	2026-12-21T03:59:21.1484100Z env:
+Clean-checkout tests and iOS build	Run browser UI regressions	2026-12-21T03:59:21.1484470Z   pythonLocation: /Users/runner/hostedtoolcache/Python/3.12.10/arm64
+Clean-checkout tests and iOS build	Run browser UI regressions	2026-12-21T03:59:21.1484880Z   PKG_CONFIG_PATH: /Users/runner/hostedtoolcache/Python/3.12.10/arm64/lib/pkgconfig
+Clean-checkout tests and iOS build	Run browser UI regressions	2026-12-21T03:59:21.1485350Z   Python_ROOT_DIR: /Users/runner/hostedtoolcache/Python/3.12.10/arm64
+Clean-checkout tests and iOS build	Run browser UI regressions	2026-12-21T03:59:21.1485810Z   Python2_ROOT_DIR: /Users/runner/hostedtoolcache/Python/3.12.10/arm64
+Clean-checkout tests and iOS build	Run browser UI regressions	2026-12-21T03:59:21.1486210Z   Python3_ROOT_DIR: /Users/runner/hostedtoolcache/Python/3.12.10/arm64
+Clean-checkout tests and iOS build	Run browser UI regressions	2026-12-21T03:59:21.1486540Z ##[endgroup]
+Clean-checkout tests and iOS build	Run browser UI regressions	2026-12-21T03:59:21.2498910Z browser UI regression checks: PASS
+Clean-checkout tests and iOS build	Run Apple regression suites	∩╗┐2026-12-21T03:59:21.2562630Z ##[group]Run bash tests/run_all_tests.sh
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:21.2562960Z ^[[36;1mbash tests/run_all_tests.sh^[[0m
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:21.2595990Z shell: /bin/bash -e {0}
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:21.2596260Z env:
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:21.2596700Z   pythonLocation: /Users/runner/hostedtoolcache/Python/3.12.10/arm64
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:21.2597200Z   PKG_CONFIG_PATH: /Users/runner/hostedtoolcache/Python/3.12.10/arm64/lib/pkgconfig
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:21.2597710Z   Python_ROOT_DIR: /Users/runner/hostedtoolcache/Python/3.12.10/arm64
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:21.2598100Z   Python2_ROOT_DIR: /Users/runner/hostedtoolcache/Python/3.12.10/arm64
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:21.2598570Z   Python3_ROOT_DIR: /Users/runner/hostedtoolcache/Python/3.12.10/arm64
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:21.2598870Z ##[endgroup]
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:21.3146580Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:21.3146970Z == WQCoreTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:23.5674730Z All WQCore regression tests passed.
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:23.5676100Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:23.5676310Z == WQAccessSafetyTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:23.8086670Z PASS: update version is the newest entry of the published source format
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:23.8087360Z PASS: anything else in source.json gives no version
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:23.8087650Z PASS: versions compare by number, not as text
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:23.8088130Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:23.8088480Z == WQHotdogTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:24.0537390Z WQHotdogTests: all tests passed
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:24.0542830Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:24.0543320Z == WQAccessMutationTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:24.9309150Z PASS: lock refused fixture
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:24.9309550Z PASS: a refused grant still reports the unlink failure
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:24.9309940Z PASS: ... after asking the folder once
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:24.9310330Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:24.9310480Z == WQAccessTreeTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:25.5890690Z PASS: move regular aside after backup
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:25.5891290Z PASS: write temp sentinel
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:25.5892420Z PASS: regular delete keeps a post-backup replacement
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:25.5893130Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:25.5893390Z == WQAccessMeasureTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:27.1896100Z PASS: a file as the root is not a tree
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:27.1896690Z PASS: log keeps the newest lines and says how many were left out
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:27.1897170Z All WQAccess measure regression tests passed.
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:27.1897580Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:27.1897740Z == WQAccessCopyTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:27.8151090Z PASS: existing destination refused up front
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:27.8151590Z PASS: cancelled tree copy publishes nothing and cleans up
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:27.8151970Z PASS: uncancelled tree copy with a cancel check succeeds
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:27.8152170Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:27.8152260Z == WQAccessScanTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:30.2731530Z PASS: rapid resume joins the replacement, never the stopping worker
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:30.2732490Z PASS: stopping worker cannot republish stale results
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:30.2733050Z All WQAccess scan lifecycle tests passed.
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:30.2735240Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:30.2735390Z == WQScanRecoveryTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:32.7329080Z PASS: cancel can release a paused worker
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:32.7329890Z PASS: foreground releases scan gate
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:32.7330740Z All scan recovery tests passed.
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:32.7331540Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:32.7333660Z == WQScanInodeCheckpointTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:33.4203260Z PHASE: child mode=corrupt-resume exited status=0
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:33.4228500Z PASS: corrupt-resume
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:33.4229290Z All inode checkpoint tests passed.
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:33.4229700Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:33.4229970Z == WQAppsCopyTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:33.9830320Z 2026-12-21 03:59:33.976 WQAppsCopyTests[5491:16128] [wqfiles] copy: /private/var/folders/q5/xlpmsm3s0x30clpb_kxky0lr0000gn/T/WQAppsCopyTests-90A39ACF-58D2-4652-B6FC-26EAB1408DC9/group-src: the container's metadata file is iOS's own and was left out
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:33.9832470Z 2026-12-21 03:59:33.978 WQAppsCopyTests[5491:16128] [wqfiles] copy: /private/var/folders/q5/xlpmsm3s0x30clpb_kxky0lr0000gn/T/WQAppsCopyTests-90A39ACF-58D2-4652-B6FC-26EAB1408DC9/group-dst -> /private/var/folders/q5/xlpmsm3s0x30clpb_kxky0lr0000gn/T/WQAppsCopyTests-90A39ACF-58D2-4652-B6FC-26EAB1408DC9/group-src (2 items) OK
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:33.9834370Z All Apps copy regression tests passed.
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:33.9834590Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:33.9834670Z == WQAppsSupportTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:34.3166170Z All Apps manifest/order/tree regression tests passed.
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:34.3167600Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:34.3168140Z == WQStoreIconsTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:34.5422190Z PASS: store icon lookup helpers
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:34.5424080Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:34.5427300Z == WQTextSupportTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:34.6885610Z PASS: UTF-8 preview cut
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:34.6886160Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:34.6886310Z == WQCacheSafetyTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:34.8302200Z WQCacheSafetyTests: passed
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:34.8302540Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:34.8302810Z == WQPlistEditorSupportTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:35.0747640Z All WQPlistEditorSupport regression tests passed.
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:35.0750850Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:35.0754550Z == WQHexViewerHelpersTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:35.2597690Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:35.2598260Z == WQArchiveTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:37.0933720Z over-limit entry count refused in 0.000 s
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:37.0934110Z WQArchiveTests: all passed
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:37.0934320Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:37.0951310Z == WQSyntaxTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:38.9377190Z All syntax highlighting tests passed.
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:38.9377580Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:38.9377770Z == WQWebSupportTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:39.1310680Z PASS: ignored range: bytes=99999999999999999999-
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:39.1311570Z PASS: an empty file has no ranges
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:39.1312310Z All Wi-Fi sharing helper tests passed.
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:39.1312860Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:39.1313270Z == WQMediaStreamTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:46.8477200Z PASS: a file changed under the stream falls back once (the file changed while it was playing)
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:46.8587980Z SKIP: ffmpeg unavailable; video stream not exercised
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:46.8688610Z All media stream tests passed.
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:46.8789490Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:46.8890620Z == WQSQLiteSaveTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:47.9623870Z PASS: saver terminated during the SQLite transaction
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:47.9624620Z PASS: target app can reopen the old database with all committed rows after interruption
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:47.9625910Z All SQLite save tests passed.
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:47.9626270Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:47.9626510Z == WQSQLiteSupportTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:48.2058490Z PASS: an existing file is never overwritten or appended to
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:48.2059130Z PASS: refused statement changed nothing
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:48.2059550Z All SQLite support tests passed.
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:48.2060660Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:48.2061000Z == WQTrashTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:50.0152720Z PASS: write fixture
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:50.0155050Z PASS: a stale -wal is emptied when the database is restored
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:50.0159630Z All Recently Deleted tests passed.
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:50.0260470Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:50.0361100Z == WQInspectorTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:55.2553150Z PASS: all three inspectors are listed
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:55.2554610Z PASS: folders are Notes, A-B and A-B 2
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:55.2555570Z All inspector tests passed.
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:55.2556000Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:55.2556170Z == WQCrashTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:56.2781210Z PASS: and the exception was recorded first
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:56.2782720Z PASS: an oversized report is cut to the limit
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:56.2783450Z All crash recorder tests passed.
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:56.2783770Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T03:59:56.2785050Z == WQLaunchServicesTests ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:00:03.1642930Z All LaunchServices regression tests passed.
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:00:03.1649750Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:00:03.1685930Z == WQPatchTests (runtime filesystem and package tests) ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:00:20.5832640Z SUPPORT FILE READ: file=journal.plist check=post-read-modification secondsMatch=true nanosecondsMatch=true opened=1797825620.576989827 after=1797825620.576989827
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:00:20.5834090Z RESTORE TRACE: STEP PASS: persist restored journal
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:00:20.5834500Z RESTORE TRACE: STEP PASS: lock backup root and run restoreLocked
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:00:20.5838700Z TEST PASS: testRestoreFailurePreservesBackups
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:00:20.5839010Z WQPatch runtime tests: PASS
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:00:20.5839180Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:00:20.5839390Z == WallpaperLabTests (runtime archive/install/restore tests) ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:00:23.4327540Z WallpaperLab runtime tests: PASS
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:00:23.4329430Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:00:23.4330590Z == WQLocalizationTests (runtime, all languages) ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:00:27.3892240Z Localization runtime checks passed for de.
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:00:27.3902260Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:00:27.3911630Z == Python release and static UI checks ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:00:55.4145560Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:00:55.4147470Z ----------------------------------------------------------------------
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:00:55.4148750Z Ran 74 tests in 27.787s
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:00:55.4149180Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:00:55.4149400Z OK
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:00:55.5070430Z browser UI regression checks: PASS
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:00:55.5076230Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:00:55.5078180Z == Strict iOS arm64 syntax/link checks ==
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:01:01.1972670Z WallpaperLabService.swift:174:13: error: 'wq_log' is unavailable: Variadic function is unavailable
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:01:01.1973470Z 172 |             try WallpaperPackageStore.delete(package)
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:01:01.1974470Z 173 |         } catch {
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:01:01.1974880Z 174 |             wq_log("wallpaper: staged package leftover after apply")
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:01:01.1976010Z     |             `- error: 'wq_log' is unavailable: Variadic function is unavailable
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:01:01.1976470Z 175 |         }
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:01:01.1976710Z 176 |         return receipt
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:01:01.1976940Z 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:01:01.1977390Z /Users/runner/work/HERRAMIENTAS-Y-MAS/HERRAMIENTAS-Y-MAS/WQAccess.h:25:6: note: 'wq_log' has been explicitly marked unavailable here
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:01:01.1977990Z  23 | 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:01:01.1978220Z  24 | // Log shared with the UI.
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:01:01.1978650Z  25 | void wq_log(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:01:01.1979170Z     |      `- note: 'wq_log' has been explicitly marked unavailable here
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:01:01.1979700Z  26 | 
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:01:01.1981710Z  27 | // Which sandbox-escape primitive wq_grant uses (Settings ΓåÆ Troubleshooting).
+Clean-checkout tests and iOS build	Run Apple regression suites	2026-12-21T04:01:01.2077930Z ##[error]Process completed with exit code 1.
+Clean-checkout tests and iOS build	Post Checkout clean source	∩╗┐2026-12-21T04:01:01.2523910Z Post job cleanup.
+Clean-checkout tests and iOS build	Post Checkout clean source	2026-12-21T04:01:01.6131880Z [command]/opt/homebrew/bin/git version
+Clean-checkout tests and iOS build	Post Checkout clean source	2026-12-21T04:01:01.6227100Z git version 2.56.1
+Clean-checkout tests and iOS build	Post Checkout clean source	2026-12-21T04:01:01.6287630Z Copying '/Users/runner/.gitconfig' to '/Users/runner/work/_temp/ba50f8d7-53c0-4800-a805-b2d2b3e213e9/.gitconfig'
+Clean-checkout tests and iOS build	Post Checkout clean source	2026-12-21T04:01:01.6289870Z Temporarily overriding HOME='/Users/runner/work/_temp/ba50f8d7-53c0-4800-a805-b2d2b3e213e9' before making global git config changes
+Clean-checkout tests and iOS build	Post Checkout clean source	2026-12-21T04:01:01.6291300Z Adding repository directory to the temporary git global config as a safe directory
+Clean-checkout tests and iOS build	Post Checkout clean source	2026-12-21T04:01:01.6292330Z [command]/opt/homebrew/bin/git config --global --add safe.directory /Users/runner/work/HERRAMIENTAS-Y-MAS/HERRAMIENTAS-Y-MAS
+Clean-checkout tests and iOS build	Post Checkout clean source	2026-12-21T04:01:01.6359090Z [command]/opt/homebrew/bin/git config --local --name-only --get-regexp core\.sshCommand
+Clean-checkout tests and iOS build	Post Checkout clean source	2026-12-21T04:01:01.6440470Z [command]/opt/homebrew/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+Clean-checkout tests and iOS build	Post Checkout clean source	2026-12-21T04:01:01.7698250Z [command]/opt/homebrew/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+Clean-checkout tests and iOS build	Post Checkout clean source	2026-12-21T04:01:01.7753650Z http.https://github.com/.extraheader
+Clean-checkout tests and iOS build	Post Checkout clean source	2026-12-21T04:01:01.7766110Z [command]/opt/homebrew/bin/git config --local --unset-all http.https://github.com/.extraheader
+Clean-checkout tests and iOS build	Post Checkout clean source	2026-12-21T04:01:01.7843350Z [command]/opt/homebrew/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+Clean-checkout tests and iOS build	Post Checkout clean source	2026-12-21T04:01:01.9106330Z [command]/opt/homebrew/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+Clean-checkout tests and iOS build	Post Checkout clean source	2026-12-21T04:01:01.9212360Z [command]/opt/homebrew/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+Clean-checkout tests and iOS build	Complete job	∩╗┐2026-12-21T04:01:02.0190200Z Cleaning up orphan processes
+Clean-checkout tests and iOS build	Complete job	2026-12-21T04:01:02.6435150Z ##[warning]Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, actions/setup-python@v5. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
