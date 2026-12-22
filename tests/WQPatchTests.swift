@@ -2372,7 +2372,12 @@ private enum WQPatchTests {
         try rule.replacementData.write(to: transactionDirectory.appendingPathComponent(appliedName))
 
         let containerFingerprint = WQPatchCodec.digest(
-            Data(PatchPathValidator.canonicalFileURL(containerRoot).path.utf8)
+            Data(
+                try SecurePatchFileSystem.canonicalRoot(
+                    containerRoot,
+                    forBundleIdentifier: rule.bundleID
+                ).path.utf8
+            )
         )
         let record = Test3105JournalRecord(
             ruleID: rule.id,

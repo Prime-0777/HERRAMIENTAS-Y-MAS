@@ -1981,7 +1981,7 @@ enum WQPatchTransaction {
                         root: root
                     )
                 }
-                preview["classification"] = exists ? "existing_directory" : "new_directory"
+                preview["classification"] = exists != nil ? "existing_directory" : "new_directory"
             } catch {
                 preview["classification"] = "conflict"
                 preview["reason"] = error.localizedDescription
@@ -3555,14 +3555,18 @@ enum WQPatchTransaction {
         let requiredDirectories = try requiredDirectories(for: project)
         let requiredDirectoryKeys = Set(requiredDirectories.map { "\($0.bundleID)\0\($0.relativePath)" })
         var seenDirectoryKeys = Set<String>()
-        let legacyFingerprint: (URL) -> Data = { root in
-            WQPatchCodec.digest(Data(PatchPathValidator.canonicalFileURL(root).path.utf8))
+        let legacyFingerprint: (String, URL) throws -> Data = { bundleID, root in
+            let canonicalRoot = try SecurePatchFileSystem.canonicalRoot(
+                root,
+                forBundleIdentifier: bundleID
+            )
+            return WQPatchCodec.digest(Data(canonicalRoot.path.utf8))
         }
         for directory in candidate.journal.createdDirectories ?? [] {
             guard try WQPatchCodec.canonicalBundle(directory.bundleID) == directory.bundleID,
                   try WQPatchCodec.canonicalRelative(directory.relativePath) == directory.relativePath,
                   let root = roots[directory.bundleID],
-                  legacyFingerprint(root) == directory.containerFingerprint else {
+                  try legacyFingerprint(directory.bundleID, root) == directory.containerFingerprint else {
                 throw WQPatchError.legacyMigrationUnsafe
             }
             let key = "\(directory.bundleID)\0\(directory.relativePath)"
@@ -3582,7 +3586,7 @@ enum WQPatchTransaction {
                   rule.relativePath == legacyRecord.relativePath,
                   WQPatchCodec.digest(rule.replacementData) == legacyRecord.replacementDigest,
                   let root = roots[legacyRecord.bundleID],
-                  legacyFingerprint(root) == legacyRecord.containerFingerprint else {
+                  try legacyFingerprint(legacyRecord.bundleID, root) == legacyRecord.containerFingerprint else {
                 throw WQPatchError.legacyMigrationUnsafe
             }
 
@@ -4446,8 +4450,12 @@ enum WQPatchTransaction {
         let requiredDirectoryKeys = Set(requiredDirectories.map {
             "\($0.bundleID)\0\($0.relativePath)"
         })
-        let legacyFingerprint: (URL) -> Data = { root in
-            WQPatchCodec.digest(Data(PatchPathValidator.canonicalFileURL(root).path.utf8))
+        let legacyFingerprint: (String, URL) throws -> Data = { bundleID, root in
+            let canonicalRoot = try SecurePatchFileSystem.canonicalRoot(
+                root,
+                forBundleIdentifier: bundleID
+            )
+            return WQPatchCodec.digest(Data(canonicalRoot.path.utf8))
         }
         var result: LegacyRestoreReadState?
 
@@ -4550,7 +4558,7 @@ enum WQPatchTransaction {
                 guard try WQPatchCodec.canonicalBundle(directory.bundleID) == directory.bundleID,
                       try WQPatchCodec.canonicalRelative(directory.relativePath) == directory.relativePath,
                       let root = roots[directory.bundleID],
-                      legacyFingerprint(root) == directory.containerFingerprint else {
+                      try legacyFingerprint(directory.bundleID, root) == directory.containerFingerprint else {
                     throw WQPatchError.legacyMigrationUnsafe
                 }
                 let key = "\(directory.bundleID)\0\(directory.relativePath)"
@@ -4574,7 +4582,7 @@ enum WQPatchTransaction {
                       rule.relativePath == record.relativePath,
                       WQPatchCodec.digest(rule.replacementData) == record.replacementDigest,
                       let root = roots[record.bundleID],
-                      legacyFingerprint(root) == record.containerFingerprint else {
+                      try legacyFingerprint(record.bundleID, root) == record.containerFingerprint else {
                     throw WQPatchError.legacyMigrationUnsafe
                 }
 
@@ -4936,7 +4944,7 @@ enum WQPatchTransaction {
         }
 
         let previewState = try SecurePatchFileSystem.withReadTransactionLock(at: backupRoot) {
-            guard let latestJournal = try activeJournal(
+            guard let latestJournal = try Self.activeJournal(
                 projectID: project.id,
                 backupRoot: backupRoot,
                 fileManager: fileManager
@@ -5051,7 +5059,7 @@ enum WQPatchTransaction {
         report["targets"] = targets
         if canRestore {
             let latestReceipt = try SecurePatchFileSystem.withReadTransactionLock(at: backupRoot) {
-                guard let latestJournal = try activeJournal(
+                guard let latestJournal = try Self.activeJournal(
                     projectID: project.id,
                     backupRoot: backupRoot,
                     fileManager: fileManager
@@ -6807,7 +6815,7 @@ private enum SecurePatchFileSystem {
         let destination = to.standardizedFileURL
         let parent = source.deletingLastPathComponent()
         guard parent == destination.deletingLastPathComponent(),
-              source.lastPathComponent != destination.lastPathComponent(),
+              source.lastPathComponent != destination.lastPathComponent,
               !source.lastPathComponent.contains("/"),
               !destination.lastPathComponent.contains("/") else {
             throw WQPatchError.recoveryRequired
@@ -8296,7 +8304,7 @@ public final class WQPatchManager: NSObject {
             }
             let root = try SecurePatchFileSystem.canonicalRoot(
                 URL(fileURLWithPath: container, isDirectory: true),
-                forBundleIdentifier: bundleID
+                forBundleIdentifier: bundle
             )
             var rules: [WQPatchRule] = []
             var directories: [WQPatchDirectory] = []
