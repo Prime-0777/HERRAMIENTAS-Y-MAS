@@ -3646,7 +3646,8 @@ private enum WQPatchTests {
                 backups: backups,
                 allowChangedTargets: false
             )
-            try Data("tampered journal".utf8).write(to: receipt.journalURL, options: .atomic)
+            let tamperedJournal = Data("tampered journal".utf8)
+            try tamperedJournal.write(to: receipt.journalURL, options: .atomic)
 
             do {
                 try WQPatchTransaction.restore(
@@ -3661,8 +3662,24 @@ private enum WQPatchTests {
                     throw TestFailure.assertion("changed journal invalidates the Restore preview")
                 }
             }
+            do {
+                try WQPatchTransaction.restore(
+                    projectID: project.id,
+                    containerRoot: root,
+                    backupRoot: backups
+                )
+                throw TestFailure.assertion("an unauthenticated journal cannot be restored without a preview")
+            } catch let error as WQPatchError {
+                guard case .journalCorrupt = error else {
+                    throw TestFailure.assertion("Restore without a preview reports journal corruption")
+                }
+            }
             try check(try Data(contentsOf: target) == Data("patched".utf8),
                       "Restore preserves the target when the authenticated journal changed")
+            try check(
+                try Data(contentsOf: receipt.journalURL) == tamperedJournal,
+                "Restore preserves the corrupt journal for recovery"
+            )
         }
     }
 

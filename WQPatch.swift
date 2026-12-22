@@ -2434,27 +2434,41 @@ enum WQPatchTransaction {
         afterDirectoryRemoval: ((Int) throws -> Void)? = nil,
         fileManager: FileManager = .default
     ) throws {
-        let bundleIDs = try restoreTraceStep("resolve bundle ID for single-root Restore") {
-            try SecurePatchFileSystem.withTransactionLock(at: backupRoot) {
-                guard let journal = try restoreTraceStep(
-                    "load active journal for bundle resolution",
-                    operation: { () throws -> Journal? in
-                        try activeJournal(
-                            projectID: projectID,
-                            sourceRuleID: sourceRuleID,
-                            backupRoot: backupRoot,
-                            fileManager: fileManager,
-                            restoreDiagnostics: true
-                        )
+        let bundleIDs: [String]
+        do {
+            bundleIDs = try restoreTraceStep("resolve bundle ID for single-root Restore") {
+                try SecurePatchFileSystem.withTransactionLock(at: backupRoot) {
+                    guard let journal = try restoreTraceStep(
+                        "load active journal for bundle resolution",
+                        operation: { () throws -> Journal? in
+                            try activeJournal(
+                                projectID: projectID,
+                                sourceRuleID: sourceRuleID,
+                                backupRoot: backupRoot,
+                                fileManager: fileManager,
+                                restoreDiagnostics: true
+                            )
+                        }
+                    ) else {
+                        restoreTrace("CONDITION FAIL: no active journal for project \(projectID)")
+                        throw WQPatchError.restoreFailed
                     }
-                ) else {
-                    restoreTrace("CONDITION FAIL: no active journal for project \(projectID)")
-                    throw WQPatchError.restoreFailed
-                }
-                return try restoreTraceStep("derive journal bundle identifiers") {
-                    try journalBundleIdentifiers(journal)
+                    return try restoreTraceStep("derive journal bundle identifiers") {
+                        try journalBundleIdentifiers(journal)
+                    }
                 }
             }
+        } catch let error as WQPatchError {
+            if previewToken != nil {
+                switch error {
+                case .journalCorrupt, .journalTooLarge, .journalStructureInvalid,
+                     .restoreFailed, .recoveryRequired, .targetModified:
+                    throw WQPatchError.stalePreview
+                default:
+                    break
+                }
+            }
+            throw error
         }
         guard bundleIDs.count == 1, let bundleID = bundleIDs.first else {
             restoreTrace("CONDITION FAIL: single-root Restore has bundleIDs=\(bundleIDs)")
