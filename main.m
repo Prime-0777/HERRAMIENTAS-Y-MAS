@@ -10284,9 +10284,16 @@ static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void
 @end
 
 @interface WQInstalledViewController : UITableViewController <UIDocumentPickerDelegate, UISearchResultsUpdating>
+- (void)reloadPatches;
 - (void)showPatchRulesAtPath:(NSString *)path source:(UIView *)source;
 - (void)askBundleAndPasswordFor:(NSString *)path restoring:(BOOL)restoring source:(UIView *)source;
 - (void)exportPatchAtPath:(NSString *)path source:(UIView *)source;
+- (void)performPatchOperationAtPath:(NSString *)path
+                          restoring:(BOOL)restoring
+                           password:(NSString *)password
+                       previewToken:(NSString *)previewToken
+             allowChangedTargets:(BOOL)allowChangedTargets
+                             source:(UIView *)source;
 @end
 
 static NSString *wq_installed_application_container_for_identifier(NSString *bundleID)
@@ -11440,7 +11447,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
 {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section != 3 || !_owner) return;
-    NSString *state = _status[@"state"] ?: @"unknown";
     BOOL canRestore = [_status[@"canRestore"] boolValue];
     NSArray *actions = canRestore
         ? @[@"Apply Patch", @"Restore Patch", @"Export .3105", @"Patch Files", @"Edit Workspace", @"Delete"]
@@ -12198,7 +12204,7 @@ static void wq_present_patch_creation_alert(
             NSString *extension = path.pathExtension.lowercaseString;
             if ([extension isEqualToString:@"tendies"]) continue;
             NSError *inspectError = nil;
-            NSDictionary *info = [WQPatchManager inspectPatchWithPath:path error:&inspectError];
+            NSDictionary *info = [WQPatchManager inspectPatchWithPath:path];
             if (!info) {
                 states[path] = @{@"state": @"invalid",
                                  @"detail": inspectError.localizedDescription ?: @"Package validation failed."};
@@ -12556,7 +12562,7 @@ static void wq_present_patch_creation_alert(
     [self presentViewController:progress animated:YES completion:^{
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSError *error = nil;
-            NSDictionary *summary = [WQPatchManager inspectPatchWithPath:copy error:&error];
+            NSDictionary *summary = [WQPatchManager inspectPatchWithPath:copy];
             dispatch_async(dispatch_get_main_queue(), ^{
                 [progress dismissViewControllerAnimated:YES completion:^{
                     if (!summary) {
