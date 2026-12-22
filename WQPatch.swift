@@ -7240,7 +7240,7 @@ enum SecurePatchFileSystem {
                 : nil
             var temporaryInstalled = false
             do {
-                guard let temporaryIdentity else { throw WQPatchError.applyFailed }
+                guard hasTemporaryIdentity else { throw WQPatchError.applyFailed }
                 try writeAll(data, fd: fd)
                 guard fchmod(fd, mode_t(mode)) == 0, fsync(fd) == 0 else {
                     throw WQPatchError.applyFailed
