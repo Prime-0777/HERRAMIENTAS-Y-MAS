@@ -514,7 +514,7 @@ class DeclaredTypeTests(unittest.TestCase):
         ordered_steps = (
             "Checkout clean source",
             "Verify clean-checkout dependencies",
-            "Compile and run strict WQPatch Swift tests",
+            "Compile strict WQPatch Swift tests",
             "Run focused Restore race regressions",
             "Run full WQPatch Swift suite",
             "Run Apple regression suites",
