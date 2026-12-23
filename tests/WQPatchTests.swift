@@ -4262,7 +4262,7 @@ private enum WQPatchTests {
             let project = makeProject(name: "Final Remove Race", rules: [
                 makeRule(path: "Documents/created.bin", replacement: Data("patch-created".utf8))
             ])
-            _ = try WQPatchTransaction.apply(project: project, containerRoot: root, backupRoot: backups)
+            let receipt = try WQPatchTransaction.apply(project: project, containerRoot: root, backupRoot: backups)
             let previewToken = try restorePreviewToken(
                 project: project,
                 root: root,
@@ -4295,12 +4295,9 @@ private enum WQPatchTests {
                     "substituting a patch-created file in the final window must not delete it"
                 )
             } catch let error as WQPatchError {
-                switch error {
-                case .targetModified, .recoveryRequired:
-                    break
-                default:
+                guard case .recoveryRequired = error else {
                     throw TestFailure.assertion(
-                        "final-window substitution before removal reports targetModified or recoveryRequired"
+                        "final-window removal substitution with incomplete rollback requires recovery"
                     )
                 }
             }
@@ -4308,6 +4305,23 @@ private enum WQPatchTests {
             try check(
                 try Data(contentsOf: target) == external,
                 "content substituted in the final remove window is not deleted"
+            )
+            let journal = try PropertyListDecoder().decode(
+                TestJournal.self,
+                from: Data(contentsOf: receipt.journalURL)
+            )
+            guard journal.status == .restoring,
+                  let recoveryDirectoryName = journal.recoveryDirectoryName,
+                  let recoveryFile = journal.records.first?.recoveryFile else {
+                throw TestFailure.assertion("final-remove substitution retains its recovery journal")
+            }
+            let recoveryDirectory = receipt.journalURL.deletingLastPathComponent()
+                .appendingPathComponent(recoveryDirectoryName, isDirectory: true)
+            let recoverySnapshot = try Data(contentsOf: recoveryDirectory.appendingPathComponent(recoveryFile))
+            try check(
+                FileManager.default.fileExists(atPath: recoveryDirectory.path)
+                    && recoverySnapshot == Data("patch-created".utf8),
+                "final-remove substitution keeps the pre-Restore snapshot available"
             )
         }
     }

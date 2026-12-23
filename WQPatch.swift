@@ -7701,25 +7701,47 @@ enum SecurePatchFileSystem {
                   expectedIdentity == nil || current.identity == expectedIdentity else {
                 throw WQPatchError.targetModified
             }
+            traceAtomicReplace(
+                "REMOVE LAST IDENTITY CHECK path=\(path) leaf=\(leaf) " +
+                    "expectedIdentity=\(expectedIdentity.map { "\($0.device):\($0.inode)" } ?? "unspecified") " +
+                    "identity=\(current.identity.device):\(current.identity.inode) " +
+                    "bytes=\(current.data.count) digestMatches=true mode=\(current.mode)"
+            )
 #if WQPATCH_TESTING
+            traceAtomicReplace("FINAL REMOVE WINDOW HOOK: path=\(path) leaf=\(leaf)")
             try WQPatchTransaction.testBeforeFinalReplace?()
+            traceAtomicReplace("FINAL REMOVE WINDOW HOOK RETURNED: path=\(path) leaf=\(leaf)")
 #endif
             let quarantine = ".wqpatch-replace-\(UUID().uuidString)"
+            traceAtomicReplace(
+                "REMOVE QUARANTINE RENAME START: path=\(path) source=\(leaf) destination=\(quarantine)"
+            )
             let quarantineError = renameExclusively(parent: parent, from: leaf, to: quarantine)
+            traceAtomicReplace(
+                "REMOVE QUARANTINE RENAME RESULT: path=\(path) destination=\(quarantine) errno=\(quarantineError)"
+            )
             if quarantineError == ENOENT { throw WQPatchError.targetModified }
             guard quarantineError == 0 else { throw WQPatchError.applyFailed }
             if syncDirectory(parent) != 0 {
-                guard restoreQuarantineEntry(
+                if restoreQuarantineEntry(
                     parent: parent,
                     quarantine: quarantine,
                     leaf: leaf,
                     identity: current.identity,
                     expectedDigest: expectedDigest,
                     expectedMode: expectedMode
-                ) else {
-                    throw WQPatchError.recoveryRequired
+                ) {
+                    throw WQPatchError.applyFailed
                 }
-                throw WQPatchError.applyFailed
+                if preserveQuarantinedEntryAtLeaf(
+                    parent: parent,
+                    quarantine: quarantine,
+                    leaf: leaf,
+                    expected: current
+                ) {
+                    throw WQPatchError.targetModified
+                }
+                throw WQPatchError.recoveryRequired
             }
             let quarantined: FileSnapshot
             do {
@@ -7731,6 +7753,18 @@ enum SecurePatchFileSystem {
                 }
                 quarantined = snapshot
             } catch {
+                traceAtomicReplace(
+                    "REMOVE QUARANTINED ENTRY NO LONGER MATCHES LAST CHECK: " +
+                        "path=\(path) quarantine=\(quarantine)"
+                )
+                if preserveQuarantinedEntryAtLeaf(
+                    parent: parent,
+                    quarantine: quarantine,
+                    leaf: leaf,
+                    expected: current
+                ) {
+                    throw WQPatchError.targetModified
+                }
                 guard restoreQuarantineEntry(
                     parent: parent,
                     quarantine: quarantine,
@@ -7743,6 +7777,9 @@ enum SecurePatchFileSystem {
                 }
                 throw WQPatchError.targetModified
             }
+            traceAtomicReplace(
+                "REMOVE VERIFIED QUARANTINE UNLINK START: path=\(path) quarantine=\(quarantine)"
+            )
             guard unlinkVerified(
                 parent: parent,
                 name: quarantine,
@@ -7750,8 +7787,14 @@ enum SecurePatchFileSystem {
                 expectedDigest: WQPatchCodec.digest(quarantined.data),
                 expectedMode: quarantined.mode
             ) else {
+                traceAtomicReplace(
+                    "REMOVE VERIFIED QUARANTINE UNLINK FAILED: path=\(path) quarantine=\(quarantine)"
+                )
                 throw WQPatchError.recoveryRequired
             }
+            traceAtomicReplace(
+                "REMOVE VERIFIED QUARANTINE UNLINK PASS: path=\(path) quarantine=\(quarantine)"
+            )
             guard syncDirectory(parent) == 0 else {
                 throw WQPatchError.applyFailed
             }
