@@ -2951,13 +2951,18 @@ private enum WQPatchTests {
             let backupURL = receipt.journalURL.deletingLastPathComponent()
                 .appendingPathComponent("original-0.bin")
             try Data("corrupt backup".utf8).write(to: backupURL)
-            try expectFailure("corrupt individual backup prevents restoration") {
+            do {
                 try WQPatchTransaction.restoreRule(
                     project: project,
                     ruleID: rule.id,
                     containerRoot: root,
                     backupRoot: backups
                 )
+                throw TestFailure.assertion("pre-existing backup corruption prevents Restore")
+            } catch let error as WQPatchError {
+                guard case .recoveryRequired = error else {
+                    throw TestFailure.assertion("pre-existing backup corruption remains a recovery error")
+                }
             }
             try check(try Data(contentsOf: target) == rule.replacementData,
                       "invalid backup does not overwrite the current target")
@@ -3828,6 +3833,10 @@ private enum WQPatchTests {
             }
             try check(try Data(contentsOf: target) == Data("patched".utf8),
                       "Restore preserves the target when the authenticated journal changed")
+            try check(
+                try Data(contentsOf: receipt.journalURL) == Data("tampered journal".utf8),
+                "Restore does not rewrite a journal changed after preview"
+            )
         }
     }
 
@@ -3855,6 +3864,7 @@ private enum WQPatchTests {
                 backups: backups,
                 allowChangedTargets: false
             )
+            let confirmedJournal = try Data(contentsOf: receipt.journalURL)
             let journal = try PropertyListDecoder().decode(
                 TestJournal.self,
                 from: Data(contentsOf: receipt.journalURL)
@@ -3863,7 +3873,7 @@ private enum WQPatchTests {
                 throw TestFailure.assertion("applied transaction records its original backup")
             }
             let backupURL = receipt.journalURL.deletingLastPathComponent().appendingPathComponent(backupName)
-            try Data("tampered backup".utf8).write(to: backupURL, options: .atomic)
+            try Data("tampered backup".utf8).write(to: backupURL)
 
             do {
                 try WQPatchTransaction.restore(
@@ -3880,6 +3890,14 @@ private enum WQPatchTests {
             }
             try check(try Data(contentsOf: target) == Data("patched".utf8),
                       "Restore does not replace a target when the confirmed backup changed")
+            try check(
+                try Data(contentsOf: backupURL) == Data("tampered backup".utf8),
+                "Restore preserves the externally changed backup"
+            )
+            try check(
+                try Data(contentsOf: receipt.journalURL) == confirmedJournal,
+                "Restore does not persist a failed attempt for a stale preview"
+            )
         }
     }
 

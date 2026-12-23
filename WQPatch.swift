@@ -1367,6 +1367,7 @@ enum WQPatchTransaction {
 
     private struct RestorePreviewBackupSnapshot: Codable, Equatable {
         let name: String
+        let size: Int64?
         let digest: Data
         let identity: WQPatchFileIdentity
     }
@@ -2557,6 +2558,28 @@ enum WQPatchTransaction {
         do {
             try restoreTraceStep("lock backup root and run restoreLocked", includeErrorDetails: false) {
                 try SecurePatchFileSystem.withTransactionLock(at: backupRoot) {
+                    let expectedPreviewReceipt: RestorePreviewReceipt?
+                    if let previewToken {
+                        restoreTrace(
+                            "PREVIEW RECEIPT VALIDATION START: before restoreLocked " +
+                                "project=\(projectID) transaction=\(transactionID?.uuidString ?? "from-token")"
+                        )
+                        let receipt = try restorePreviewReceiptFromToken(
+                            previewToken,
+                            projectID: projectID,
+                            transactionID: transactionID,
+                            allowChangedTargets: allowChangedTargets,
+                            backupRoot: backupRoot
+                        )
+                        try validateRootSnapshots(
+                            receipt.roots,
+                            expectedBundleIDs: Array(containerRoots.keys)
+                        )
+                        try validateRestorePreviewFiles(receipt, backupRoot: backupRoot)
+                        expectedPreviewReceipt = receipt
+                    } else {
+                        expectedPreviewReceipt = nil
+                    }
                     try restoreLocked(
                         projectID: projectID,
                         sourceRuleID: sourceRuleID,
@@ -2565,6 +2588,7 @@ enum WQPatchTransaction {
                         backupRoot: backupRoot,
                         allowChangedTargets: allowChangedTargets,
                         previewToken: previewToken,
+                        expectedPreviewReceipt: expectedPreviewReceipt,
                         beforeWrite: beforeWrite,
                         beforeDirectoryRemoval: beforeDirectoryRemoval,
                         afterDirectoryQuarantine: afterDirectoryQuarantine,
@@ -2578,7 +2602,10 @@ enum WQPatchTransaction {
             restoreTraceError("RESTORE BODY ERROR", error: operationError)
             if let patchError = operationError as? WQPatchError {
                 switch patchError {
-                case .stalePreview, .journalKeyMissing, .journalKeyAccessDenied, .journalKeychainFailure,
+                case .stalePreview:
+                    restoreTrace("FAILED RESTORE ATTEMPT SKIPPED: authenticated preview is stale")
+                    throw patchError
+                case .journalKeyMissing, .journalKeyAccessDenied, .journalKeychainFailure,
                      .journalCorrupt, .journalTooLarge, .journalStructureInvalid:
                     throw patchError
                 default:
@@ -2622,6 +2649,7 @@ enum WQPatchTransaction {
         backupRoot: URL,
         allowChangedTargets: Bool,
         previewToken: String?,
+        expectedPreviewReceipt: RestorePreviewReceipt?,
         beforeWrite: ((Int) throws -> Void)?,
         beforeDirectoryRemoval: ((Int) throws -> Void)?,
         afterDirectoryQuarantine: ((Int) throws -> Void)?,
@@ -2650,19 +2678,6 @@ enum WQPatchTransaction {
             return result
         }
 
-        let expectedPreviewReceipt: RestorePreviewReceipt?
-        if let previewToken {
-            expectedPreviewReceipt = try restorePreviewReceiptFromToken(
-                previewToken,
-                projectID: projectID,
-                transactionID: transactionID,
-                allowChangedTargets: allowChangedTargets,
-                backupRoot: backupRoot
-            )
-        } else {
-            expectedPreviewReceipt = nil
-        }
-
         let loadedJournal: Journal?
         do {
             loadedJournal = try restoreLockedStep(
@@ -2673,7 +2688,8 @@ enum WQPatchTransaction {
                         sourceRuleID: sourceRuleID,
                         backupRoot: backupRoot,
                         fileManager: fileManager,
-                        restoreDiagnostics: true
+                        restoreDiagnostics: true,
+                        expectedRestorePreview: expectedPreviewReceipt
                     )
                 }
             )
@@ -4519,7 +4535,12 @@ enum WQPatchTransaction {
                 backupPayloads[name] = VerifiedRestoreBackup(snapshot: backup, digest: digest)
                 cachedBackupBytes += backup.data.count
             }
-            return RestorePreviewBackupSnapshot(name: name, digest: digest, identity: backup.identity)
+            return RestorePreviewBackupSnapshot(
+                name: name,
+                size: Int64(backup.data.count),
+                digest: digest,
+                identity: backup.identity
+            )
         }.sorted { $0.name < $1.name }
         let targets = try journal.records.map { record -> RestorePreviewTargetSnapshot in
             guard let root = roots[record.bundleID ?? journal.bundleID] else {
@@ -4633,6 +4654,68 @@ enum WQPatchTransaction {
         }
         return snapshot.identity == receipt.journalIdentity
             && WQPatchCodec.digest(snapshot.data) == receipt.journalDigest
+    }
+
+    private static func validateRestorePreviewFiles(
+        _ receipt: RestorePreviewReceipt,
+        backupRoot: URL
+    ) throws {
+        restoreTrace(
+            "PREVIEW RECEIPT JOURNAL CHECK: transaction=\(receipt.transactionID) before restoreLocked"
+        )
+        guard try restorePreviewJournalMatches(receipt, backupRoot: backupRoot) else {
+            restoreTrace("PREVIEW RECEIPT STALE: journal identity or digest changed")
+            throw WQPatchError.stalePreview
+        }
+
+        let transactionDirectory = backupRoot
+            .appendingPathComponent(receipt.projectID.uuidString, isDirectory: true)
+            .appendingPathComponent(receipt.transactionID.uuidString, isDirectory: true)
+        for expected in receipt.backups {
+            guard let expectedSize = expected.size else {
+                restoreTrace(
+                    "PREVIEW RECEIPT STALE: authenticated backup size is absent " +
+                        "name=\(expected.name) before restoreLocked"
+                )
+                throw WQPatchError.stalePreview
+            }
+            let snapshot: SecurePatchFileSystem.FileSnapshot
+            do {
+                snapshot = try SecurePatchFileSystem.readSupportFile(
+                    name: expected.name,
+                    directory: transactionDirectory,
+                    expectedDirectoryIdentity: receipt.transactionDirectoryIdentity
+                )
+            } catch let error as WQPatchError {
+                guard case .recoveryRequired = error else { throw error }
+                restoreTrace(
+                    "PREVIEW RECEIPT STALE: backup missing or replaced " +
+                        "name=\(expected.name) before restoreLocked"
+                )
+                throw WQPatchError.stalePreview
+            }
+
+            let actualSize = snapshot.stamp?.size ?? Int64(snapshot.data.count)
+            let actualDigest = WQPatchCodec.digest(snapshot.data)
+            restoreTrace(
+                "PREVIEW RECEIPT BACKUP CHECK: name=\(expected.name) " +
+                    "identityMatches=\(snapshot.identity == expected.identity) " +
+                    "size=\(actualSize) expectedSize=\(expectedSize) " +
+                    "digestMatches=\(actualDigest == expected.digest)"
+            )
+            guard snapshot.identity == expected.identity,
+                  actualSize == expectedSize,
+                  actualDigest == expected.digest else {
+                restoreTrace(
+                    "PREVIEW RECEIPT STALE: backup changed after preview " +
+                        "name=\(expected.name) before restoreLocked"
+                )
+                throw WQPatchError.stalePreview
+            }
+        }
+        restoreTrace(
+            "PREVIEW RECEIPT VALIDATION PASS: journal and backups match before restoreLocked"
+        )
     }
 
     private static func readLegacy3105RestoreState(
@@ -4798,6 +4881,7 @@ enum WQPatchTransaction {
                     }
                     backups.append(RestorePreviewBackupSnapshot(
                         name: backupName,
+                        size: Int64(backup.data.count),
                         digest: expectedDigest,
                         identity: backup.identity
                     ))
@@ -4817,6 +4901,7 @@ enum WQPatchTransaction {
                     }
                     backups.append(RestorePreviewBackupSnapshot(
                         name: appliedName,
+                        size: Int64(applied.data.count),
                         digest: record.replacementDigest,
                         identity: applied.identity
                     ))
@@ -5422,7 +5507,8 @@ enum WQPatchTransaction {
         includeRuleScopedTransactions: Bool = false,
         backupRoot: URL,
         fileManager: FileManager,
-        restoreDiagnostics: Bool = false
+        restoreDiagnostics: Bool = false,
+        expectedRestorePreview: RestorePreviewReceipt? = nil
     ) throws -> WQPatchTransactionReceipt? {
         try restoreTraceStep("validate backup root \(backupRoot.path)", enabled: restoreDiagnostics) {
             try SecurePatchFileSystem.validateDirectory(backupRoot)
@@ -5515,6 +5601,28 @@ enum WQPatchTransaction {
                 }
                 throw WQPatchError.recoveryRequired
             }
+            if let expectedRestorePreview,
+               journal.sourceRuleID == sourceRuleID,
+               journal.transactionID != expectedRestorePreview.transactionID {
+                switch journal.status {
+                case .prepared, .applying, .applied, .restoring:
+                    throw WQPatchError.stalePreview
+                case .restored, .rolledBack:
+                    break
+                }
+            }
+            let previewReceiptForJournal: RestorePreviewReceipt?
+            if let expectedRestorePreview,
+               expectedRestorePreview.transactionID == journal.transactionID {
+                let journalMatchesPreview = try restorePreviewJournalMatches(
+                    expectedRestorePreview,
+                    backupRoot: backupRoot
+                )
+                guard journalMatchesPreview else { throw WQPatchError.stalePreview }
+                previewReceiptForJournal = expectedRestorePreview
+            } else {
+                previewReceiptForJournal = nil
+            }
             let bundleIDs = try restoreTraceStep("derive journal bundle identifiers", enabled: restoreDiagnostics) {
                 try journalBundleIdentifiers(journal)
             }
@@ -5545,17 +5653,46 @@ enum WQPatchTransaction {
                         }
                         throw WQPatchError.recoveryRequired
                     }
-                    let backupData = try restoreTraceStep(
-                        "read original backup for \(record.relativePath)",
-                        enabled: restoreDiagnostics
-                    ) {
-                        try readSupportFile(name: backupName, directory: directory)
+                    let confirmedBackup = previewReceiptForJournal?.backups.first {
+                        $0.name == backupName
                     }
-                    let backupMatches = WQPatchCodec.digest(backupData) == expectedDigest
+                    if previewReceiptForJournal != nil, confirmedBackup == nil {
+                        throw WQPatchError.stalePreview
+                    }
+                    let backupSnapshot: SecurePatchFileSystem.FileSnapshot
+                    do {
+                        backupSnapshot = try restoreTraceStep(
+                            "read original backup for \(record.relativePath)",
+                            enabled: restoreDiagnostics
+                        ) {
+                            try SecurePatchFileSystem.readSupportFile(
+                                name: backupName,
+                                directory: directory,
+                                expectedDirectoryIdentity: previewReceiptForJournal?.transactionDirectoryIdentity
+                            )
+                        }
+                    } catch let error as WQPatchError {
+                        if previewReceiptForJournal != nil {
+                            switch error {
+                            case .recoveryRequired:
+                                throw WQPatchError.stalePreview
+                            default:
+                                break
+                            }
+                        }
+                        throw error
+                    }
+                    let backupDigest = WQPatchCodec.digest(backupSnapshot.data)
+                    if let confirmedBackup,
+                       (backupSnapshot.identity != confirmedBackup.identity
+                           || backupDigest != confirmedBackup.digest) {
+                        throw WQPatchError.stalePreview
+                    }
+                    let backupMatches = backupDigest == expectedDigest
                     if restoreDiagnostics {
                         restoreTrace(
                             "ORIGINAL BACKUP VALIDATION: path=\(record.relativePath) " +
-                                "bytes=\(backupData.count) digestMatches=\(backupMatches)"
+                                "bytes=\(backupSnapshot.data.count) digestMatches=\(backupMatches)"
                         )
                     }
                     guard backupMatches else {
@@ -6580,14 +6717,16 @@ enum WQPatchTransaction {
         sourceRuleID: UUID? = nil,
         backupRoot: URL,
         fileManager: FileManager,
-        restoreDiagnostics: Bool = false
+        restoreDiagnostics: Bool = false,
+        expectedRestorePreview: RestorePreviewReceipt? = nil
     ) throws -> Journal? {
         guard let receipt = try validatedActiveReceiptLocked(
             projectID: projectID,
             sourceRuleID: sourceRuleID,
             backupRoot: backupRoot,
             fileManager: fileManager,
-            restoreDiagnostics: restoreDiagnostics
+            restoreDiagnostics: restoreDiagnostics,
+            expectedRestorePreview: expectedRestorePreview
         ) else {
             return nil
         }
