@@ -3237,6 +3237,27 @@ static NSString *const kWQSearchSubfoldersPref = @"WQSearchSubfolders";
 - (BOOL)wq_wantsToolbar;
 @end
 
+@interface WQPatchCreateViewController : UITableViewController <UITextFieldDelegate>
+- (instancetype)initWithBundleIDs:(NSArray<NSString *> *)bundleIDs
+                     appGroupIDs:(NSArray<NSString *> *)appGroupIDs
+                       isPrivate:(BOOL)isPrivate
+                      completion:(void (^)(NSString *, NSString *, NSArray<NSString *> *, NSDictionary<NSString *, NSString *> *, BOOL, NSString *))completion;
+- (instancetype)initWithBundleIDs:(NSArray<NSString *> *)bundleIDs
+                     appGroupIDs:(NSArray<NSString *> *)appGroupIDs
+               selectedBundleIDs:(NSArray<NSString *> *)selectedBundleIDs
+                 sourceContainer:(NSString *)sourceContainer
+                   selectedPaths:(NSArray<NSString *> *)selectedPaths
+                        isPrivate:(BOOL)isPrivate
+                      completion:(void (^)(NSString *, NSString *, NSArray<NSString *> *, NSDictionary<NSString *, NSString *> *, BOOL, NSString *))completion
+                   fileCompletion:(void (^)(NSString *, NSString *, NSString *, NSArray<NSString *> *, BOOL, NSString *))fileCompletion;
+@end
+
+@interface WQPatchOperationViewController : UIViewController
+- (instancetype)initWithTitle:(NSString *)title detail:(NSString *)detail;
+- (void)completeSuccess:(BOOL)success detail:(NSString *)detail;
+- (void)completeSuccess:(BOOL)success detail:(NSString *)detail retryAction:(dispatch_block_t)retryAction;
+@end
+
 
 @implementation WQDirViewController {
     NSString *_path;
@@ -10293,6 +10314,35 @@ static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void
 - (void)showCreatePatchAlertPrivate:(BOOL)isPrivate;
 @end
 
+@interface WQInstalledViewController ()
+- (void)showPatchDetailsAtPath:(NSString *)path source:(UIView *)source;
+- (void)showPatchRulesAtPath:(NSString *)path source:(UIView *)source;
+- (void)promptToValidateImportedPatchAtPath:(NSString *)path packageID:(NSString *)packageID;
+- (void)validateImportedPatchAtPath:(NSString *)path
+                           password:(NSString *)password
+                          packageID:(NSString *)packageID;
+- (void)reloadPatches;
+- (void)reloadPatchesWithCompletion:(void (^)(BOOL installed))completion
+                          packageID:(NSString *)packageID;
+- (void)patchUnlockPasswordDidChange:(UITextField *)field;
+- (void)loadPatchRulesAtPath:(NSString *)path password:(NSString *)password source:(UIView *)source;
+- (void)askBundleAndPasswordFor:(NSString *)path restoring:(BOOL)restoring source:(UIView *)source;
+- (void)performPatchOperationAtPath:(NSString *)path
+                          restoring:(BOOL)restoring
+                           password:(NSString *)password
+                       previewToken:(NSString *)previewToken
+               allowChangedTargets:(BOOL)allowChangedTargets
+                             source:(UIView *)source;
+- (void)exportPatchAtPath:(NSString *)path source:(UIView *)source;
+- (void)performPatchRuleOperationAtPath:(NSString *)path
+                                   rule:(NSDictionary *)rule
+                             restoring:(BOOL)restoring
+                              password:(NSString *)password
+                             presenter:(UIViewController *)presenter
+                            completion:(void (^)(BOOL))completion;
+- (void)presentPickerForExtensions:(NSArray<NSString *> *)extensions;
+@end
+
 static NSDictionary<NSString *, NSDictionary<NSString *, id> *> *wq_patch_application_target_map(void);
 static NSDictionary<NSString *, NSDictionary<NSString *, id> *> *wq_patch_data_container_target_map(void);
 static NSDictionary<NSString *, NSDictionary<NSString *, id> *> *wq_patch_app_group_target_map(void);
@@ -10842,7 +10892,7 @@ static NSString *wq_patch_display_name(NSString *path, NSDictionary *info)
     NSDictionary *access = _accessReports[bundleID];
     cell.textLabel.text = target[@"name"] ?: bundleID;
     NSString *path = target[@"container"] ?: @"";
-    NSString *state = _checkingIDs containsObject:bundleID
+    NSString *state = [_checkingIDs containsObject:bundleID]
         ? WQLocalizedNullable(@"Checking patch targets and authorized access.")
         : (access ? wq_patch_access_state_label(access[@"state"])
                   : WQLocalizedNullable(@"Directory resolved; access not checked"));
@@ -10872,7 +10922,7 @@ static NSString *wq_patch_display_name(NSString *path, NSDictionary *info)
                     selectWhenAvailable:(BOOL)selectWhenAvailable
                               showError:(BOOL)showError
 {
-    if (_checkingIDs containsObject:bundleID || _accessReports[bundleID]) return;
+    if ([_checkingIDs containsObject:bundleID] || _accessReports[bundleID]) return;
     NSDictionary<NSString *, id> *target = _targetDetailsByID[bundleID];
     if (!target[@"container"]) return;
     [_checkingIDs addObject:bundleID];
@@ -10950,21 +11000,6 @@ static NSString *wq_patch_display_name(NSString *path, NSDictionary *info)
     [self.navigationController popViewControllerAnimated:YES];
 }
 
-@end
-
-@interface WQPatchCreateViewController : UITableViewController <UITextFieldDelegate>
-- (instancetype)initWithBundleIDs:(NSArray<NSString *> *)bundleIDs
-                     appGroupIDs:(NSArray<NSString *> *)appGroupIDs
-                     isPrivate:(BOOL)isPrivate
-                     completion:(void (^)(NSString *, NSString *, NSArray<NSString *> *, NSDictionary<NSString *, NSString *> *, BOOL, NSString *))completion;
-- (instancetype)initWithBundleIDs:(NSArray<NSString *> *)bundleIDs
-                     appGroupIDs:(NSArray<NSString *> *)appGroupIDs
-                 selectedBundleIDs:(NSArray<NSString *> *)selectedBundleIDs
-                   sourceContainer:(NSString *)sourceContainer
-                   selectedPaths:(NSArray<NSString *> *)selectedPaths
-                        isPrivate:(BOOL)isPrivate
-                         completion:(void (^)(NSString *, NSString *, NSArray<NSString *> *, NSDictionary<NSString *, NSString *> *, BOOL, NSString *))completion
-                    fileCompletion:(void (^)(NSString *, NSString *, NSString *, NSArray<NSString *> *, BOOL, NSString *))fileCompletion;
 @end
 
 @implementation WQPatchCreateViewController {
@@ -12024,12 +12059,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
 
 @end
 
-@interface WQPatchOperationViewController : UIViewController
-- (instancetype)initWithTitle:(NSString *)title detail:(NSString *)detail;
-- (void)completeSuccess:(BOOL)success detail:(NSString *)detail;
-- (void)completeSuccess:(BOOL)success detail:(NSString *)detail retryAction:(dispatch_block_t)retryAction;
-@end
-
 @implementation WQPatchOperationViewController {
     UILabel *_titleLabel;
     UILabel *_detailLabel;
@@ -12726,34 +12755,6 @@ static void wq_present_patch_creation_alert(
 }
 
 static char kWQPatchUnlockActionKey;
-
-@interface WQInstalledViewController ()
-- (void)showPatchDetailsAtPath:(NSString *)path source:(UIView *)source;
-- (void)showPatchRulesAtPath:(NSString *)path source:(UIView *)source;
-- (void)promptToValidateImportedPatchAtPath:(NSString *)path packageID:(NSString *)packageID;
-- (void)validateImportedPatchAtPath:(NSString *)path
-                           password:(NSString *)password
-                          packageID:(NSString *)packageID;
-- (void)reloadPatchesWithCompletion:(void (^)(BOOL installed))completion
-                          packageID:(NSString *)packageID;
-- (void)patchUnlockPasswordDidChange:(UITextField *)field;
-- (void)loadPatchRulesAtPath:(NSString *)path password:(NSString *)password source:(UIView *)source;
-- (void)askBundleAndPasswordFor:(NSString *)path restoring:(BOOL)restoring source:(UIView *)source;
-- (void)performPatchOperationAtPath:(NSString *)path
-                          restoring:(BOOL)restoring
-                           password:(NSString *)password
-                       previewToken:(NSString *)previewToken
-             allowChangedTargets:(BOOL)allowChangedTargets
-                             source:(UIView *)source;
-- (void)exportPatchAtPath:(NSString *)path source:(UIView *)source;
-- (void)performPatchRuleOperationAtPath:(NSString *)path
-                                   rule:(NSDictionary *)rule
-                             restoring:(BOOL)restoring
-                              password:(NSString *)password
-                             presenter:(UIViewController *)presenter
-                            completion:(void (^)(BOOL))completion;
-- (void)presentPickerForExtensions:(NSArray<NSString *> *)extensions;
-@end
 
 @implementation WQInstalledViewController {
     NSMutableArray<NSString *> *_patchPaths;
