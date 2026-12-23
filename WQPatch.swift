@@ -7238,6 +7238,42 @@ enum SecurePatchFileSystem {
         return WQPatchFileIdentity(device: UInt64(info.st_dev), inode: UInt64(info.st_ino))
     }
 
+    private static func preserveQuarantinedEntryAtLeaf(
+        parent: Int32,
+        quarantine: String,
+        leaf: String,
+        expected: FileSnapshot
+    ) -> Bool {
+        guard let snapshot = try? readAt(parent: parent, leaf: quarantine) else {
+            traceAtomicReplace(
+                "QUARANTINE PRESERVATION FAILED: could not read \(quarantine) for \(leaf)"
+            )
+            return false
+        }
+        let digest = WQPatchCodec.digest(snapshot.data)
+        traceAtomicReplace(
+            "QUARANTINE PRESERVATION START: leaf=\(leaf) quarantine=\(quarantine) " +
+                "expectedIdentity=\(expected.identity.device):\(expected.identity.inode) " +
+                "expectedBytes=\(expected.data.count) " +
+                "expectedDigest=\(WQPatchCodec.digest(expected.data).base64EncodedString()) " +
+                "identity=\(snapshot.identity.device):\(snapshot.identity.inode) " +
+                "bytes=\(snapshot.data.count) digest=\(digest.base64EncodedString())"
+        )
+        let restored = restoreQuarantineEntry(
+            parent: parent,
+            quarantine: quarantine,
+            leaf: leaf,
+            identity: snapshot.identity,
+            expectedDigest: digest,
+            expectedMode: snapshot.mode
+        )
+        traceAtomicReplace(
+            "QUARANTINE PRESERVATION \(restored ? "PASS" : "FAIL"): leaf=\(leaf) " +
+                "quarantine=\(quarantine)"
+        )
+        return restored
+    }
+
     private static func restoreQuarantineEntry(
         parent: Int32,
         quarantine: String,
@@ -7315,6 +7351,12 @@ enum SecurePatchFileSystem {
         WQPatchTransaction.testAfterRestoreQuarantineClone?(parent, quarantine, leaf)
 #endif
         return true
+    }
+
+    private static func traceAtomicReplace(_ message: String) {
+#if WQPATCH_TESTING
+        FileHandle.standardError.write(Data("RESTORE TRACE: FINAL REPLACE: \(message)\n".utf8))
+#endif
     }
 
     /// Unlinks only if the name still denotes the exact verified inode.
@@ -7490,8 +7532,26 @@ enum SecurePatchFileSystem {
                     mode: expectedCurrentMode,
                     identity: expectedCurrentIdentity
                 )
+                let lastDigestMatches: Bool
+                if let latest, let expectedCurrentDigest {
+                    lastDigestMatches = WQPatchCodec.digest(latest.data) == expectedCurrentDigest
+                } else {
+                    lastDigestMatches = latest == nil && expectedCurrentDigest == nil
+                }
+                traceAtomicReplace(
+                    "LAST IDENTITY CHECK path=\(path) leaf=\(leaf) " +
+                        "expectedIdentity=\(expectedCurrentIdentity.map { "\($0.device):\($0.inode)" } ?? "unspecified") " +
+                        "identity=\(latest.map { "\($0.identity.device):\($0.identity.inode)" } ?? "absent") " +
+                        "bytes=\(latest?.data.count ?? 0) " +
+                        "expectedDigest=\(expectedCurrentDigest?.base64EncodedString() ?? "none") " +
+                        "digestMatches=\(lastDigestMatches) " +
+                        "expectedMode=\(expectedCurrentMode.map { String($0) } ?? "unspecified") " +
+                        "mode=\(latest.map { String($0.mode) } ?? "absent")"
+                )
 #if WQPATCH_TESTING
+                traceAtomicReplace("FINAL REPLACE WINDOW HOOK: path=\(path) leaf=\(leaf)")
                 try WQPatchTransaction.testBeforeFinalReplace?()
+                traceAtomicReplace("FINAL REPLACE WINDOW HOOK RETURNED: path=\(path) leaf=\(leaf)")
 #endif
                 if expectedAbsent {
                     // Install only if the leaf is still absent; an externally
@@ -7507,7 +7567,13 @@ enum SecurePatchFileSystem {
                     // caller did not supply an identity.
                     let verifiedIdentity = expectedCurrentIdentity ?? latest.identity
                     let quarantine = ".wqpatch-replace-\(UUID().uuidString)"
+                    traceAtomicReplace(
+                        "QUARANTINE RENAME START: path=\(path) source=\(leaf) destination=\(quarantine)"
+                    )
                     let quarantineError = renameExclusively(parent: parent, from: leaf, to: quarantine)
+                    traceAtomicReplace(
+                        "QUARANTINE RENAME RESULT: path=\(path) destination=\(quarantine) errno=\(quarantineError)"
+                    )
                     if quarantineError == ENOENT { throw WQPatchError.targetModified }
                     guard quarantineError == 0 else { throw WQPatchError.applyFailed }
                     if syncDirectory(parent) != 0 {
@@ -7537,6 +7603,18 @@ enum SecurePatchFileSystem {
                         )
                         quarantined = snapshot
                     } catch {
+                        traceAtomicReplace(
+                            "QUARANTINED ENTRY NO LONGER MATCHES LAST CHECK: " +
+                                "path=\(path) quarantine=\(quarantine)"
+                        )
+                        if preserveQuarantinedEntryAtLeaf(
+                            parent: parent,
+                            quarantine: quarantine,
+                            leaf: leaf,
+                            expected: latest
+                        ) {
+                            throw WQPatchError.targetModified
+                        }
                         // Restore only the original verified inode and bytes;
                         // otherwise preserve the quarantine for recovery.
                         guard restoreQuarantineEntry(
@@ -7551,7 +7629,13 @@ enum SecurePatchFileSystem {
                         }
                         throw WQPatchError.targetModified
                     }
+                    traceAtomicReplace(
+                        "TEMPORARY INSTALL START: path=\(path) source=\(temporary) destination=\(leaf)"
+                    )
                     let installError = renameExclusively(parent: parent, from: temporary, to: leaf)
+                    traceAtomicReplace(
+                        "TEMPORARY INSTALL RESULT: path=\(path) destination=\(leaf) errno=\(installError)"
+                    )
                     guard installError == 0 else {
                         if installError != EEXIST,
                            restoreQuarantineEntry(
