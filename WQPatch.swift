@@ -6951,11 +6951,26 @@ enum SecurePatchFileSystem {
     private static let readFlags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW
 
     static func canonicalRoot(_ url: URL, forBundleIdentifier bundleID: String) throws -> URL {
+        try canonicalRoot(
+            url,
+            forBundleIdentifier: bundleID,
+            isAppGroup: bundleID.hasPrefix("group.")
+        )
+    }
+
+    static func canonicalRoot(
+        _ url: URL,
+        forBundleIdentifier bundleID: String,
+        isAppGroup: Bool
+    ) throws -> URL {
         guard try WQPatchCodec.canonicalBundle(bundleID) == bundleID,
               !bundleID.hasPrefix("systemgroup."),
-              url.isFileURL,
+              isAppGroup == bundleID.hasPrefix("group.") else {
+            throw WQPatchError.invalidBundle
+        }
+        guard url.isFileURL,
               url.path.hasPrefix("/") else {
-            throw WQPatchError.unsafePath
+            throw WQPatchError.invalidBundle
         }
         var suppliedInfo = stat()
         guard url.path.withCString({ lstat($0, &suppliedInfo) }) == 0,
@@ -6982,7 +6997,7 @@ enum SecurePatchFileSystem {
                 && Array(components.suffix(marker.count + 2).dropLast().dropFirst()) == marker
                 && UUID(uuidString: components.last ?? "") != nil
         }
-        let permitted = bundleID.hasPrefix("group.")
+        let permitted = isAppGroup
             ? hasContainerShape(appGroupMarker)
             : hasContainerShape(applicationMarker)
         guard permitted else {
@@ -8932,6 +8947,7 @@ public final class WQPatchManager: NSObject {
         createPatch(
             container: container,
             bundleIdentifiers: [bundleID],
+            sourceIsAppGroup: bundleID.hasPrefix("group."),
             selectedPaths: selectedPaths,
             name: name,
             author: author,
@@ -8956,6 +8972,33 @@ public final class WQPatchManager: NSObject {
         createPatch(
             container: container,
             bundleIdentifiers: [bundleID] + additionalBundleIDs,
+            sourceIsAppGroup: bundleID.hasPrefix("group."),
+            selectedPaths: selectedPaths,
+            name: name,
+            author: author,
+            isPrivate: isPrivate,
+            password: password,
+            error: error
+        )
+    }
+
+    @objc(createPatchWithContainer:bundleID:additionalBundleIDs:sourceIsAppGroup:selectedPaths:name:author:isPrivate:password:error:)
+    public static func createPatch(
+        container: String,
+        bundleID: String,
+        additionalBundleIDs: [String],
+        sourceIsAppGroup: Bool,
+        selectedPaths: [String],
+        name: String,
+        author: String,
+        isPrivate: Bool,
+        password: String,
+        error: NSErrorPointer
+    ) -> String? {
+        createPatch(
+            container: container,
+            bundleIdentifiers: [bundleID] + additionalBundleIDs,
+            sourceIsAppGroup: sourceIsAppGroup,
             selectedPaths: selectedPaths,
             name: name,
             author: author,
@@ -8968,6 +9011,7 @@ public final class WQPatchManager: NSObject {
     private static func createPatch(
         container: String,
         bundleIdentifiers: [String],
+        sourceIsAppGroup: Bool,
         selectedPaths: [String],
         name: String,
         author: String,
@@ -8976,107 +9020,16 @@ public final class WQPatchManager: NSObject {
         error: NSErrorPointer
     ) -> String? {
         do {
-            guard !isPrivate || !password.isEmpty else { throw WQPatchError.passwordRequired }
-            let bundles = try bundleIdentifiers.map(WQPatchCodec.canonicalBundle)
-            guard !bundles.isEmpty,
-                  Set(bundles).count == bundles.count,
-                  bundles.allSatisfy({ !$0.hasPrefix("systemgroup.") }),
-                  let bundle = bundles.first else {
-                throw WQPatchError.invalidBundle
-            }
-            let root = try SecurePatchFileSystem.canonicalRoot(
-                URL(fileURLWithPath: container, isDirectory: true),
-                forBundleIdentifier: bundle
-            )
-            var rules: [WQPatchRule] = []
-            var directories: [WQPatchDirectory] = []
-            var enumerationFailed = false
-
-            for selected in selectedPaths {
-                let sourceURL = URL(fileURLWithPath: selected).standardizedFileURL
-                let sourceValues = try sourceURL.resourceValues(
-                    forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
-                )
-                guard sourceValues.isSymbolicLink != true else { throw WQPatchError.symbolicLinkUnsupported }
-                let realSource = sourceURL.resolvingSymlinksInPath().standardizedFileURL
-                let relative = try relativePath(of: realSource, below: root)
-                if sourceValues.isDirectory == true {
-                    guard try SecurePatchFileSystem.missingDirectories([relative], root: root).isEmpty else {
-                        throw WQPatchError.invalidProject
-                    }
-                    directories.append(WQPatchDirectory(id: UUID(), bundleID: bundle, relativePath: try WQPatchCodec.canonicalRelative(relative)))
-                    guard let enumerator = FileManager.default.enumerator(
-                        at: sourceURL,
-                        includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey],
-                        options: [],
-                        errorHandler: { _, _ in
-                            enumerationFailed = true
-                            return false
-                        }
-                    ) else { throw WQPatchError.invalidProject }
-                    while let item = enumerator.nextObject() as? URL {
-                        let values = try item.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey])
-                        guard values.isSymbolicLink != true else {
-                            if values.isDirectory == true { enumerator.skipDescendants() }
-                            throw WQPatchError.symbolicLinkUnsupported
-                        }
-                        let realItem = item.resolvingSymlinksInPath().standardizedFileURL
-                        let itemRelative = try relativePath(of: realItem, below: root)
-                        if values.isDirectory == true {
-                            guard try SecurePatchFileSystem.missingDirectories([itemRelative], root: root).isEmpty else {
-                                throw WQPatchError.invalidProject
-                            }
-                            directories.append(WQPatchDirectory(id: UUID(), bundleID: bundle, relativePath: itemRelative))
-                        } else if values.isRegularFile == true {
-                            guard let snapshot = try SecurePatchFileSystem.readFile(
-                                relativePath: itemRelative,
-                                root: root,
-                                allowMissing: false
-                            ) else { throw WQPatchError.invalidProject }
-                            rules.append(WQPatchRule(
-                                id: UUID(),
-                                bundleID: bundle,
-                                relativePath: itemRelative,
-                                replacementFilename: item.lastPathComponent,
-                                replacementData: snapshot.data
-                            ))
-                        } else {
-                            throw WQPatchError.invalidProject
-                        }
-                    }
-                } else if sourceValues.isRegularFile == true {
-                    guard let snapshot = try SecurePatchFileSystem.readFile(
-                        relativePath: relative,
-                        root: root,
-                        allowMissing: false
-                    ) else { throw WQPatchError.invalidProject }
-                    rules.append(WQPatchRule(
-                        id: UUID(),
-                        bundleID: bundle,
-                        relativePath: try WQPatchCodec.canonicalRelative(relative),
-                        replacementFilename: sourceURL.lastPathComponent,
-                        replacementData: snapshot.data
-                    ))
-                } else {
-                    throw WQPatchError.invalidProject
-                }
-
-            }
-            guard !enumerationFailed else { throw WQPatchError.invalidProject }
-            guard !isPrivate || !password.isEmpty else { throw WQPatchError.passwordRequired }
-            let now = Date()
-            let project = WQPatchProject(
-                id: UUID(),
-                name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-                author: author.trimmingCharacters(in: .whitespacesAndNewlines),
+            let project = try makeProjectFromSources(
+                container: container,
+                bundleIdentifiers: bundleIdentifiers,
+                sourceIsAppGroup: sourceIsAppGroup,
+                selectedPaths: selectedPaths,
+                name: name,
+                author: author,
                 isPrivate: isPrivate,
-                createdAt: now,
-                updatedAt: now,
-                bundleIdentifiers: bundles,
-                directories: directories,
-                rules: rules
+                password: password
             )
-            try WQPatchCodec.validate(project)
             let documents = try FileManager.default.url(
                 for: .documentDirectory,
                 in: .userDomainMask,
@@ -9096,6 +9049,133 @@ public final class WQPatchManager: NSObject {
             ])
             return nil
         }
+    }
+
+    static func makeProjectFromSources(
+        container: String,
+        bundleIdentifiers: [String],
+        sourceIsAppGroup: Bool,
+        selectedPaths: [String],
+        name: String,
+        author: String,
+        isPrivate: Bool,
+        password: String
+    ) throws -> WQPatchProject {
+        guard !isPrivate || !password.isEmpty else { throw WQPatchError.passwordRequired }
+        let bundles = try bundleIdentifiers.map(WQPatchCodec.canonicalBundle)
+        guard !bundles.isEmpty,
+              Set(bundles).count == bundles.count,
+              bundles.allSatisfy({ !$0.hasPrefix("systemgroup.") }),
+              let bundle = bundles.first else {
+            throw WQPatchError.invalidBundle
+        }
+        guard sourceIsAppGroup == bundle.hasPrefix("group.") else {
+            throw WQPatchError.invalidBundle
+        }
+        let root = try SecurePatchFileSystem.canonicalRoot(
+            URL(fileURLWithPath: container, isDirectory: true),
+            forBundleIdentifier: bundle,
+            isAppGroup: sourceIsAppGroup
+        )
+        var rules: [WQPatchRule] = []
+        var directories: [WQPatchDirectory] = []
+        var enumerationFailed = false
+
+        for selected in selectedPaths {
+            let sourceURL = URL(fileURLWithPath: selected).standardizedFileURL
+            let sourceValues = try sourceURL.resourceValues(
+                forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
+            )
+            guard sourceValues.isSymbolicLink != true else { throw WQPatchError.symbolicLinkUnsupported }
+            let realSource = sourceURL.resolvingSymlinksInPath().standardizedFileURL
+            let relative = try relativePath(of: realSource, below: root)
+            if sourceValues.isDirectory == true {
+                guard try SecurePatchFileSystem.missingDirectories([relative], root: root).isEmpty else {
+                    throw WQPatchError.invalidProject
+                }
+                directories.append(WQPatchDirectory(
+                    id: UUID(),
+                    bundleID: bundle,
+                    relativePath: try WQPatchCodec.canonicalRelative(relative)
+                ))
+                guard let enumerator = FileManager.default.enumerator(
+                    at: sourceURL,
+                    includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey],
+                    options: [],
+                    errorHandler: { _, _ in
+                        enumerationFailed = true
+                        return false
+                    }
+                ) else { throw WQPatchError.invalidProject }
+                while let item = enumerator.nextObject() as? URL {
+                    let values = try item.resourceValues(
+                        forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
+                    )
+                    guard values.isSymbolicLink != true else {
+                        if values.isDirectory == true { enumerator.skipDescendants() }
+                        throw WQPatchError.symbolicLinkUnsupported
+                    }
+                    let realItem = item.resolvingSymlinksInPath().standardizedFileURL
+                    let itemRelative = try relativePath(of: realItem, below: root)
+                    if values.isDirectory == true {
+                        guard try SecurePatchFileSystem.missingDirectories([itemRelative], root: root).isEmpty else {
+                            throw WQPatchError.invalidProject
+                        }
+                        directories.append(WQPatchDirectory(
+                            id: UUID(),
+                            bundleID: bundle,
+                            relativePath: itemRelative
+                        ))
+                    } else if values.isRegularFile == true {
+                        guard let snapshot = try SecurePatchFileSystem.readFile(
+                            relativePath: itemRelative,
+                            root: root,
+                            allowMissing: false
+                        ) else { throw WQPatchError.invalidProject }
+                        rules.append(WQPatchRule(
+                            id: UUID(),
+                            bundleID: bundle,
+                            relativePath: itemRelative,
+                            replacementFilename: item.lastPathComponent,
+                            replacementData: snapshot.data
+                        ))
+                    } else {
+                        throw WQPatchError.invalidProject
+                    }
+                }
+            } else if sourceValues.isRegularFile == true {
+                guard let snapshot = try SecurePatchFileSystem.readFile(
+                    relativePath: relative,
+                    root: root,
+                    allowMissing: false
+                ) else { throw WQPatchError.invalidProject }
+                rules.append(WQPatchRule(
+                    id: UUID(),
+                    bundleID: bundle,
+                    relativePath: try WQPatchCodec.canonicalRelative(relative),
+                    replacementFilename: sourceURL.lastPathComponent,
+                    replacementData: snapshot.data
+                ))
+            } else {
+                throw WQPatchError.invalidProject
+            }
+        }
+
+        guard !enumerationFailed else { throw WQPatchError.invalidProject }
+        let now = Date()
+        let project = WQPatchProject(
+            id: UUID(),
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            author: author.trimmingCharacters(in: .whitespacesAndNewlines),
+            isPrivate: isPrivate,
+            createdAt: now,
+            updatedAt: now,
+            bundleIdentifiers: bundles,
+            directories: directories,
+            rules: rules
+        )
+        try WQPatchCodec.validate(project)
+        return project
     }
 
     private static func relativePath(of target: URL, below root: URL) throws -> String {

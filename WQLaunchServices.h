@@ -50,4 +50,10 @@ NSString *_Nullable wq_group_id_for_container(NSString *path);
 // wq_load_display_names() reads the database again when it changed.
 NSDictionary<NSString *, NSString *> *wq_ls_group_folders(void);
 
+// Immutable LaunchServices maps copied atomically from one loaded store
+// snapshot, for consumers that need to derive related target lists together.
+// Keys: containerPaths, containerBundleIDs, appGroupFolders,
+// bundleContainers, and bundleContainerBundleIDs.
+NSDictionary<NSString *, id> *wq_ls_target_discovery_snapshot(void);
+
 NS_ASSUME_NONNULL_END

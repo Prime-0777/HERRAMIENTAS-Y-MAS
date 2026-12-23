@@ -1648,16 +1648,42 @@ NSDictionary<NSString *, NSString *> *wq_ls_group_folders(void)
     }
 }
 
+static NSArray<NSString *> *wq_ls_bundle_containers_locked(
+    NSDictionary<NSString *, NSString *> *bundleContainerIDs
+)
+{
+    NSMutableArray<NSString *> *list = [NSMutableArray new];
+    for (NSString *container in bundleContainerIDs) {
+        struct stat st;
+        if ([gLSBundleContainersFirst containsObject:container] ||
+            lstat(container.fileSystemRepresentation, &st) == 0) {
+            [list addObject:container];
+        }
+    }
+    return [list sortedArrayUsingSelector:@selector(compare:)];
+}
+
 NSArray<NSString *> *wq_ls_bundle_containers(void)
 {
     @synchronized (wq_ls_lock()) {
-        NSMutableArray<NSString *> *list = [NSMutableArray new];
-        for (NSString *container in wq_bundle_containers_locked()) {
-            struct stat st;
-            if ([gLSBundleContainersFirst containsObject:container] || lstat(container.fileSystemRepresentation, &st) == 0)
-                [list addObject:container];
-        }
-        return [list sortedArrayUsingSelector:@selector(compare:)];
+        wq_load_ls_names_locked();
+        return wq_ls_bundle_containers_locked(wq_bundle_containers_locked());
+    }
+}
+
+NSDictionary<NSString *, id> *wq_ls_target_discovery_snapshot(void)
+{
+    @synchronized (wq_ls_lock()) {
+        wq_load_ls_names_locked();
+        NSDictionary<NSString *, NSString *> *bundleContainers =
+            wq_bundle_containers_locked();
+        return @{
+            @"containerPaths": gLSAllPaths ?: @[],
+            @"containerBundleIDs": gLSContainers ?: @{},
+            @"appGroupFolders": gLSGroupIDs ?: @{},
+            @"bundleContainers": wq_ls_bundle_containers_locked(bundleContainers),
+            @"bundleContainerBundleIDs": bundleContainers ?: @{}
+        };
     }
 }
 

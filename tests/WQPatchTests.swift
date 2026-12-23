@@ -364,6 +364,9 @@ private enum WQPatchTests {
         try runTest("testPackageRoundTrips", testPackageRoundTrips)
         try runTest("testBundleIdentifiersResolveSingleAndMultiBundlePackages", testBundleIdentifiersResolveSingleAndMultiBundlePackages)
         try runTest("testWorkspaceSeededPatchCreation", testWorkspaceSeededPatchCreation)
+        try runTest("testNewPatchSourceCreationBuildsRelativePackages", testNewPatchSourceCreationBuildsRelativePackages)
+        try runTest("testNewPatchSourceClassificationRejectsAmbiguousApplicationIDs", testNewPatchSourceClassificationRejectsAmbiguousApplicationIDs)
+        try runTest("testNewPatchSourceCreationRejectsEscapesAndSymlinks", testNewPatchSourceCreationRejectsEscapesAndSymlinks)
         try runTest("testLegacySchemaRoundTrips", testLegacySchemaRoundTrips)
         try runTest("testLegacyProjectFields", testLegacyProjectFields)
         try runTest("testPrivatePackages", testPrivatePackages)
@@ -653,6 +656,212 @@ private enum WQPatchTests {
                 ),
                 "rejected empty patch does not create transaction backups"
             )
+        }
+    }
+
+    private static func testNewPatchSourceCreationBuildsRelativePackages() throws {
+        try withTemporaryDirectory { directory in
+            let appRoot = directory.appendingPathComponent("Application", isDirectory: true)
+            let singleFile = appRoot.appendingPathComponent("Documents/settings.plist")
+            let selectedDirectory = appRoot.appendingPathComponent("Library/Settings", isDirectory: true)
+            let nestedFile = selectedDirectory.appendingPathComponent("Profiles/account.db")
+            try FileManager.default.createDirectory(
+                at: singleFile.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try FileManager.default.createDirectory(
+                at: nestedFile.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data("application-setting".utf8).write(to: singleFile)
+            try Data("nested-profile".utf8).write(to: nestedFile)
+
+            let appProject = try WQPatchManager.makeProjectFromSources(
+                container: appRoot.path,
+                bundleIdentifiers: [bundleID, "com.example.patchtests.extra"],
+                sourceIsAppGroup: false,
+                selectedPaths: [singleFile.path, selectedDirectory.path],
+                name: "Application Sources",
+                author: "Test Author",
+                isPrivate: false,
+                password: ""
+            )
+            let expectedAppPaths: Set<String> = [
+                "Documents/settings.plist",
+                "Library/Settings/Profiles/account.db"
+            ]
+            try check(
+                Set(appProject.rules.map(\.relativePath)) == expectedAppPaths
+                    && appProject.rules.allSatisfy { $0.bundleID == bundleID }
+                    && appProject.rules.allSatisfy { !$0.relativePath.hasPrefix("/") }
+                    && Set(appProject.directories.map(\.relativePath)) == [
+                        "Library/Settings",
+                        "Library/Settings/Profiles"
+                    ],
+                "application source files become safe relative patch targets"
+            )
+
+            let groupID = "group.com.example.patchtests"
+            let groupRoot = directory.appendingPathComponent("AppGroup", isDirectory: true)
+            let groupFile = groupRoot.appendingPathComponent("Library/group-state.bin")
+            try FileManager.default.createDirectory(
+                at: groupFile.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data("group-state".utf8).write(to: groupFile)
+            let groupProject = try WQPatchManager.makeProjectFromSources(
+                container: groupRoot.path,
+                bundleIdentifiers: [groupID],
+                sourceIsAppGroup: true,
+                selectedPaths: [groupFile.path],
+                name: "App Group Sources",
+                author: "Test Author",
+                isPrivate: false,
+                password: ""
+            )
+            try check(
+                groupProject.bundleIdentifiers == [groupID]
+                    && groupProject.rules.count == 1
+                    && groupProject.rules[0].bundleID == groupID
+                    && groupProject.rules[0].relativePath == "Library/group-state.bin",
+                "App Group source keeps its own target identity and relative path"
+            )
+
+            let patchesRoot = directory.appendingPathComponent("Patches", isDirectory: true)
+            let appPackage = try WQPatchPackageStore.createPackage(
+                for: appProject,
+                password: nil,
+                in: patchesRoot
+            )
+            let groupPackage = try WQPatchPackageStore.createPackage(
+                for: groupProject,
+                password: nil,
+                in: patchesRoot
+            )
+            let reopenedApp = try WQPatchCodec.decode(Data(contentsOf: appPackage))
+            let reopenedGroup = try WQPatchCodec.decode(Data(contentsOf: groupPackage))
+            try check(
+                reopenedApp == appProject
+                    && reopenedGroup == groupProject
+                    && reopenedApp.rules.count == 2
+                    && reopenedGroup.rules.first?.relativePath == "Library/group-state.bin",
+                "created application and App Group packages reopen with their source rules"
+            )
+        }
+    }
+
+    private static func testNewPatchSourceClassificationRejectsAmbiguousApplicationIDs() throws {
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("Application", isDirectory: true)
+            let source = root.appendingPathComponent("Documents/settings.plist")
+            try FileManager.default.createDirectory(
+                at: source.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data("application-setting".utf8).write(to: source)
+
+            try expectFailure("application bundle IDs using the reserved App Group prefix are rejected") {
+                _ = try WQPatchManager.makeProjectFromSources(
+                    container: root.path,
+                    bundleIdentifiers: ["group.com.example.patchtests"],
+                    sourceIsAppGroup: false,
+                    selectedPaths: [source.path],
+                    name: "Ambiguous Application",
+                    author: "",
+                    isPrivate: false,
+                    password: ""
+                )
+            }
+            try expectFailure("an application root cannot be declared as an App Group") {
+                _ = try WQPatchManager.makeProjectFromSources(
+                    container: root.path,
+                    bundleIdentifiers: [bundleID],
+                    sourceIsAppGroup: true,
+                    selectedPaths: [source.path],
+                    name: "Misclassified Application",
+                    author: "",
+                    isPrivate: false,
+                    password: ""
+                )
+            }
+        }
+    }
+
+    private static func testNewPatchSourceCreationRejectsEscapesAndSymlinks() throws {
+        try withTemporaryDirectory { directory in
+            let root = directory.appendingPathComponent("Application", isDirectory: true)
+            let otherRoot = directory.appendingPathComponent("OtherApplication", isDirectory: true)
+            let source = root.appendingPathComponent("Documents/source.bin")
+            let outside = otherRoot.appendingPathComponent("Documents/outside.bin")
+            try FileManager.default.createDirectory(
+                at: source.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try FileManager.default.createDirectory(
+                at: outside.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data("source".utf8).write(to: source)
+            try Data("outside".utf8).write(to: outside)
+
+            for escapedPath in [
+                outside.path,
+                root.appendingPathComponent("../OtherApplication/Documents/outside.bin").path
+            ] {
+                try expectFailure("source path outside the selected root is rejected") {
+                    _ = try WQPatchManager.makeProjectFromSources(
+                        container: root.path,
+                        bundleIdentifiers: [bundleID],
+                        sourceIsAppGroup: false,
+                        selectedPaths: [escapedPath],
+                        name: "Escaped Source",
+                        author: "",
+                        isPrivate: false,
+                        password: ""
+                    )
+                }
+            }
+
+            let directLink = root.appendingPathComponent("Documents/external.bin")
+            try FileManager.default.createSymbolicLink(
+                atPath: directLink.path,
+                withDestinationPath: outside.path
+            )
+            try expectFailure("selected symbolic link is rejected") {
+                _ = try WQPatchManager.makeProjectFromSources(
+                    container: root.path,
+                    bundleIdentifiers: [bundleID],
+                    sourceIsAppGroup: false,
+                    selectedPaths: [directLink.path],
+                    name: "Linked Source",
+                    author: "",
+                    isPrivate: false,
+                    password: ""
+                )
+            }
+
+            let linkedDirectory = root.appendingPathComponent("Library/External", isDirectory: true)
+            try FileManager.default.createDirectory(
+                at: linkedDirectory.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try FileManager.default.createSymbolicLink(
+                atPath: linkedDirectory.path,
+                withDestinationPath: otherRoot.path
+            )
+            let escapedThroughLink = linkedDirectory.appendingPathComponent("Documents/outside.bin")
+            try expectFailure("directory symlink escaping the selected root is rejected") {
+                _ = try WQPatchManager.makeProjectFromSources(
+                    container: root.path,
+                    bundleIdentifiers: [bundleID],
+                    sourceIsAppGroup: false,
+                    selectedPaths: [escapedThroughLink.path],
+                    name: "Linked Directory Source",
+                    author: "",
+                    isPrivate: false,
+                    password: ""
+                )
+            }
         }
     }
 

@@ -103,11 +103,10 @@ static BOOL wq_regular_file_for_ui(NSString *path)
 // is slow in other apps' containers.
 static NSString *const kWQShowItemCountsPref = @"WQShowItemCounts";
 // Reopen Last Folder (issue #41): off for new installations (wq_apply_new_install_defaults),
-// on for those who had it before. Check for Updates: on by default.
+// on for those who had it before.
 static NSString *const kWQReopenOffPref = @"WQReopenLastFolderOff";
 static NSString *const kWQLastFolderPref = @"WQLastFolder";
 static NSString *const kWQUpdateCheckOffPref = @"WQUpdateCheckOff";
-static NSString *const kWQUpdateCheckedPref = @"WQUpdateCheckedAt";
 static BOOL wq_show_item_counts(void)
 {
     return [NSUserDefaults.standardUserDefaults boolForKey:kWQShowItemCountsPref];
@@ -3237,6 +3236,13 @@ static NSString *const kWQSearchSubfoldersPref = @"WQSearchSubfolders";
 - (BOOL)wq_wantsToolbar;
 @end
 
+static BOOL wq_patch_container_root_matches_target(NSString *path,
+                                                  NSString *identifier,
+                                                  NSDictionary<NSString *, id> *launchServicesSnapshot,
+                                                  BOOL *isAppGroup);
+static NSString *wq_patch_canonical_container_path(NSString *path);
+static NSString *wq_patch_structural_container_for_path(NSString *path, BOOL isDirectory);
+
 @interface WQPatchCreateViewController : UITableViewController <UITextFieldDelegate>
 - (instancetype)initWithBundleIDs:(NSArray<NSString *> *)bundleIDs
                      appGroupIDs:(NSArray<NSString *> *)appGroupIDs
@@ -3249,7 +3255,8 @@ static NSString *const kWQSearchSubfoldersPref = @"WQSearchSubfolders";
                    selectedPaths:(NSArray<NSString *> *)selectedPaths
                         isPrivate:(BOOL)isPrivate
                       completion:(void (^)(NSString *, NSString *, NSArray<NSString *> *, NSDictionary<NSString *, NSString *> *, BOOL, NSString *))completion
-                   fileCompletion:(void (^)(NSString *, NSString *, NSString *, NSArray<NSString *> *, BOOL, NSString *))fileCompletion;
+                   fileCompletion:(void (^)(NSString *, NSString *, NSArray<NSString *> *, NSString *, BOOL,
+                                            NSString *, NSArray<NSString *> *, BOOL, NSString *))fileCompletion;
 @end
 
 @interface WQPatchOperationViewController : UIViewController
@@ -5208,17 +5215,9 @@ static NSString *const kWQSearchSubfoldersPref = @"WQSearchSubfolders";
         WQDirViewController *strongSelf = weakSelf;
         if (!current || !strongSelf) return nil;
         NSMutableArray *actions = [NSMutableArray new];
-        NSString *container = current.isDir ? [itemPath copy] : itemPath.stringByDeletingLastPathComponent;
-        NSString *bundleID = nil;
-        for (NSString *candidate = container; candidate.length > 1; candidate = candidate.stringByDeletingLastPathComponent) {
-            bundleID = wq_container_label(candidate);
-            if (bundleID.length) {
-                container = candidate;
-                break;
-            }
-            if ([candidate isEqualToString:candidate.stringByDeletingLastPathComponent]) break;
-        }
-        if (bundleID.length) {
+        NSString *container =
+            wq_patch_structural_container_for_path(itemPath, current.isDir);
+        if (container.length) {
             [actions addObject:[UIAction actionWithTitle:WQLocalizedNullable(@"Create Patch")
                                                    image:[UIImage systemImageNamed:@"shippingbox"]
                                               identifier:nil
@@ -5226,15 +5225,18 @@ static NSString *const kWQSearchSubfoldersPref = @"WQSearchSubfolders";
             __weak WQDirViewController *weakOwner = strongSelf;
             WQPatchCreateViewController *form =
                 [[WQPatchCreateViewController alloc]
-                    initWithBundleIDs:@[bundleID]
-                    appGroupIDs:[bundleID hasPrefix:@"group."] ? @[bundleID] : @[]
-                    selectedBundleIDs:@[bundleID]
+                    initWithBundleIDs:@[]
+                    appGroupIDs:@[]
+                    selectedBundleIDs:@[]
                     sourceContainer:container
                     selectedPaths:@[itemPath]
                     isPrivate:NO
                     completion:nil
                     fileCompletion:^(NSString *patchName,
                                      NSString *author,
+                                     NSArray<NSString *> *bundleIDs,
+                                     NSString *sourceBundleID,
+                                     BOOL sourceIsAppGroup,
                                      NSString *sourceContainer,
                                      NSArray<NSString *> *selectedPaths,
                                      BOOL isPrivate,
@@ -5251,15 +5253,53 @@ static NSString *const kWQSearchSubfoldersPref = @"WQSearchSubfolders";
                     [owner presentViewController:operation animated:YES completion:^{
                         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                             NSError *error = nil;
-                            NSString *packagePath =
-                                [WQPatchManager createPatchWithContainer:sourceContainer
-                                                                 bundleID:bundleID
-                                                            selectedPaths:selectedPaths
-                                                                   name:patchName
-                                                                 author:author
-                                                               isPrivate:isPrivate
-                                                                password:patchPassword
-                                                                  error:&error];
+                            NSString *packagePath = nil;
+                            BOOL verifiedSourceIsAppGroup = NO;
+                            NSDictionary<NSString *, id> *launchServicesSnapshot =
+                                wq_ls_target_discovery_snapshot();
+                            if (!sourceBundleID.length ||
+                                !wq_patch_container_root_matches_target(
+                                    sourceContainer,
+                                    sourceBundleID,
+                                    launchServicesSnapshot,
+                                    &verifiedSourceIsAppGroup
+                                ) ||
+                                verifiedSourceIsAppGroup != sourceIsAppGroup) {
+                                error = [NSError errorWithDomain:@"WQPatchUI" code:10 userInfo:@{
+                                    NSLocalizedDescriptionKey:
+                                        WQLocalizedNullable(
+                                            @"WQ Files cannot obtain authorized access to the selected container."
+                                        )
+                                }];
+                            } else {
+                                NSDictionary *access =
+                                    wq_patch_container_access_report(sourceContainer, NO);
+                                if (![access[@"authorized"] boolValue] || ![access[@"readable"] boolValue]) {
+                                    NSString *detail = [access[@"error"] isKindOfClass:NSString.class]
+                                        && [access[@"error"] length]
+                                        ? access[@"error"]
+                                        : wq_patch_access_state_label(access[@"state"]);
+                                    error = [NSError errorWithDomain:@"WQPatchUI" code:11 userInfo:@{
+                                        NSLocalizedDescriptionKey: detail
+                                    }];
+                                } else {
+                                    NSArray<NSString *> *additionalBundleIDs =
+                                        bundleIDs.count > 1
+                                            ? [bundleIDs subarrayWithRange:NSMakeRange(1, bundleIDs.count - 1)]
+                                            : @[];
+                                    packagePath =
+                                        [WQPatchManager createPatchWithContainer:sourceContainer
+                                                                         bundleID:sourceBundleID
+                                                              additionalBundleIDs:additionalBundleIDs
+                                                               sourceIsAppGroup:sourceIsAppGroup
+                                                                    selectedPaths:selectedPaths
+                                                                           name:patchName
+                                                                         author:author
+                                                                       isPrivate:isPrivate
+                                                                        password:patchPassword
+                                                                          error:&error];
+                                }
+                            }
                             dispatch_async(dispatch_get_main_queue(), ^{
                                 [operation completeSuccess:packagePath.length
                                                      detail:packagePath.length
@@ -7802,126 +7842,6 @@ static UIView *WQPrismSectionHeaderView(NSString *title, NSString *detail)
     return row;
 }
 
-// Set once the startup check ran (in either design), so switching designs
-// doesn't run it again or reopen the last folder.
-// Check for Updates, for both start screens: at most every 12 hours, one
-// request for the public source.json on GitHub (no data about the device is
-// sent). `show` runs on the main thread with a version newer than this one:
-// at once for one found earlier, and again when the request finds one.
-static void wq_check_for_update(void (^show)(NSString *version))
-{
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    if ([defaults boolForKey:kWQUpdateCheckOffPref]) return;
-    NSDate *last = [defaults objectForKey:kWQUpdateCheckedPref];
-    NSString *known = [defaults stringForKey:@"WQUpdateAvailable"];
-    NSString *mine = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"0";
-    BOOL knownNewer = WQVersionIsNewer(known, mine);
-    if (knownNewer) show(known);
-    // The banner names a version. While it is up, ask again each time the
-    // start screen loads (five minutes apart at most, which is how long
-    // GitHub's own cache holds the file): a newer release may be out, and
-    // the banner would go on naming the one found last time.
-    NSTimeInterval interval = knownNewer ? 5 * 60 : 12 * 3600;
-    if ([last isKindOfClass:NSDate.class] && -last.timeIntervalSinceNow < interval) return;
-    NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
-    config.timeoutIntervalForRequest = 15;
-    config.HTTPCookieStorage = nil;
-    NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/kolbicz/WQFiles/main/source.json"];
-    config.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;   // never an answer kept from before
-    config.URLCache = nil;
-    NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
-    [[session dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
-        if (error || status != 200 || data.length > 1024 * 1024) {
-            wq_log(@"update check: failed (%@)", error.localizedDescription ?: [NSString stringWithFormat:@"HTTP %ld", (long)status]);
-            return;
-        }
-        NSString *version = WQUpdateVersionInSource(data);
-        if (!version) return;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [defaults setObject:NSDate.date forKey:kWQUpdateCheckedPref];
-            [defaults setObject:version forKey:@"WQUpdateAvailable"];
-            BOOL newer = WQVersionIsNewer(version, mine);
-            wq_log(@"update check: latest %@, this is %@%@", version, mine, newer ? @" (update available)" : @"");
-            if (newer) show(version);
-        });
-    }] resume];
-    [session finishTasksAndInvalidate];   // or the session lives until the app quits
-}
-
-// The update banner's tap. WQFiles-trollstore.tipa is the only build signed
-// as WQFILES000.cz.kolbi.wqfiles (entitlements-trollstore.plist), so that
-// identity says this install came from the .tipa; TrollStore's own marker
-// next to the app can't be checked, because iOS keeps the folder around the
-// app's bundle closed. With full TrollStore on the device the release's
-// .tipa goes straight to its apple-magnifier://install link (TrollStore
-// 1.3+ took over that system scheme so apps can't detect it by its own); with TrollStore Lite, or
-// neither known, it is downloaded to open in the installer. Every other
-// install goes to the release page: SideStore and AltStore users who added
-// the source see the update there.
-typedef struct __SecTask *WQUpdateTaskRef;
-extern WQUpdateTaskRef SecTaskCreateFromSelf(CFAllocatorRef allocator);
-extern CFTypeRef SecTaskCopyValueForEntitlement(WQUpdateTaskRef task, CFStringRef entitlement, CFErrorRef *error);
-
-static NSString *wq_own_application_identifier(void)
-{
-    WQUpdateTaskRef task = SecTaskCreateFromSelf(kCFAllocatorDefault);
-    if (!task) return nil;
-    CFTypeRef value = SecTaskCopyValueForEntitlement(task, CFSTR("application-identifier"), NULL);
-    CFRelease(task);
-    if (!value) return nil;
-    NSString *appID = CFGetTypeID(value) == CFStringGetTypeID() ? [(__bridge NSString *)value copy] : nil;
-    CFRelease(value);
-    return appID;
-}
-
-static void wq_open_update(UIViewController *host, UIView *source, NSString *version)
-{
-    NSURL *page = [NSURL URLWithString:@"https://github.com/kolbicz/WQFiles/releases/latest"];
-    NSString *appID = wq_own_application_identifier();
-    BOOL tipa = [appID hasPrefix:@"WQFILES000."];
-    NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:@"0123456789."];
-    BOOL plainVersion = version.length && [version stringByTrimmingCharactersInSet:allowed].length == 0;
-    if (!tipa || !plainVersion) {
-        wq_log(@"update: opening the release page (%@)", tipa ? @"unexpected version" : [NSString stringWithFormat:@"signed as %@", appID ?: @"(no application-identifier)"]);
-        [UIApplication.sharedApplication openURL:page options:@{} completionHandler:nil];
-        return;
-    }
-    NSURL *tipaURL = [NSURL URLWithString:[NSString stringWithFormat:
-        @"https://github.com/kolbicz/WQFiles/releases/download/v%@/WQFiles-trollstore.tipa", version]];
-    BOOL trollStore = wq_bundle_path_for_id(@"com.opa334.TrollStore") != nil;
-    BOOL lite = wq_bundle_path_for_id(@"com.opa334.TrollStoreLite") != nil;
-    if (!trollStore || lite) {
-        wq_log(@"update: .tipa install, %@; downloading %@", lite ? @"TrollStore Lite installed" : @"TrollStore not found", tipaURL.lastPathComponent);
-        [UIApplication.sharedApplication openURL:tipaURL options:@{} completionHandler:nil];
-        return;
-    }
-    // The link only reaches TrollStore while its URL Scheme setting is on;
-    // off, iOS opens Magnifier and reports success, and a sandboxed app
-    // can't read which app holds the scheme. So the user picks.
-    NSURLComponents *install = [NSURLComponents componentsWithString:@"apple-magnifier://install"];
-    install.queryItems = @[[NSURLQueryItem queryItemWithName:@"url" value:tipaURL.absoluteString]];
-    UIAlertController *sheet = wq_alert_controller(WQVerbatim(WQLocalizedFormat(@"Update to WQ Files %@", version)),
-        @"Install with TrollStore needs URL Scheme turned on in TrollStore's settings; otherwise iOS opens the Magnifier app. Download in Browser saves the .tipa to open in TrollStore.",
-        UIAlertControllerStyleActionSheet);
-    [sheet addAction:wq_alert_action(@"Install with TrollStore", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
-        wq_log(@"update: .tipa install with TrollStore; asking it to install %@ %@", version, tipaURL.lastPathComponent);
-        [UIApplication.sharedApplication openURL:install.URL options:@{} completionHandler:^(BOOL success) {
-            if (success) return;
-            wq_log(@"update: TrollStore didn't take the install link; downloading %@", tipaURL.lastPathComponent);
-            [UIApplication.sharedApplication openURL:tipaURL options:@{} completionHandler:nil];
-        }];
-    })];
-    [sheet addAction:wq_alert_action(@"Download in Browser", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
-        wq_log(@"update: .tipa install with TrollStore; downloading %@ in the browser", tipaURL.lastPathComponent);
-        [UIApplication.sharedApplication openURL:tipaURL options:@{} completionHandler:nil];
-    })];
-    [sheet addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
-    sheet.popoverPresentationController.sourceView = source ?: host.view;
-    sheet.popoverPresentationController.sourceRect = (source ?: host.view).bounds;
-    [host presentViewController:sheet animated:YES completion:nil];
-}
-
 // Shared by both start screens (new design in a tab bar, classic without).
 
 // Whether the start screen is in front with nothing over it, so an alert or
@@ -8599,7 +8519,6 @@ static void wq_present_go_to_path(UIViewController *host, void (^openFolder)(NSS
     UIView *_heroView;
     CAGradientLayer *_heroTint;       // Flow and Minimal: the theme accent over the hero
     CAShapeLayer *_heroWaves;         // Flow only
-    UIView *_updateBanner;
     UIView *_statusPill;
     UILabel *_statusLabel;
     UILabel *_heroSubtitle;
@@ -8610,7 +8529,6 @@ static void wq_present_go_to_path(UIViewController *host, void (^openFolder)(NSS
     BOOL _sawStartup;
     BOOL _healthRetryScheduled;
     NSDictionary *_reopenFolder;
-    NSString *_availableVersion;
 }
 
 - (instancetype)init
@@ -8673,9 +8591,8 @@ static void wq_present_go_to_path(UIViewController *host, void (^openFolder)(NSS
     [super viewDidAppear:animated];
     [self presentPendingHealthFailure];
     if (wq_startup_checked) {
-        if (!_sawStartup) {   // built by a design switch: the banner is per screen
+        if (!_sawStartup) {   // built by a design switch: refresh the status card
             _sawStartup = YES;
-            [self checkForUpdate];
             [self updateHealthUI];
         }
         _reopenFolder = nil;
@@ -8687,7 +8604,6 @@ static void wq_present_go_to_path(UIViewController *host, void (^openFolder)(NSS
     NSDictionary *last = [NSUserDefaults.standardUserDefaults dictionaryForKey:kWQLastFolderPref];
     if (![NSUserDefaults.standardUserDefaults boolForKey:kWQReopenOffPref] && [last[@"path"] isKindOfClass:NSString.class])
         _reopenFolder = last;
-    [self checkForUpdate];
     [self runHealthCheck];
 }
 
@@ -9163,13 +9079,10 @@ static void wq_present_go_to_path(UIViewController *host, void (^openFolder)(NSS
     UIButton *credit = wq_credit_button(creditCfg);
 
     UIButtonConfiguration *mykCfg = [UIButtonConfiguration plainButtonConfiguration];
-    mykCfg.attributedTitle = [[NSAttributedString alloc] initWithString:wq_patch_credit_name()
-        attributes:@{
-            NSFontAttributeName: [UIFont preferredFontForTextStyle:UIFontTextStyleCaption2],
-            NSForegroundColorAttributeName: UIColor.tertiaryLabelColor
-        }];
+    mykCfg.title = wq_patch_credit_name();
     mykCfg.titleAlignment = UIButtonConfigurationTitleAlignmentCenter;
     mykCfg.buttonSize = UIButtonConfigurationSizeSmall;
+    mykCfg.baseForegroundColor = UIColor.systemRedColor;
     UIButton *myk = [UIButton buttonWithConfiguration:mykCfg primaryAction:[UIAction actionWithHandler:^(UIAction *__unused a) {
         [UIApplication.sharedApplication openURL:[NSURL URLWithString:@"https://t.me/TheMyk_8"]
                                          options:@{}
@@ -9677,41 +9590,6 @@ static void wq_present_go_to_path(UIViewController *host, void (^openFolder)(NSS
     NSDictionary *last = _reopenFolder;
     _reopenFolder = nil;
     wq_start_screen_reopen(self, last);
-}
-
-// MARK: Update check
-
-- (void)checkForUpdate
-{
-    __weak typeof(self) weakSelf = self;
-    wq_check_for_update(^(NSString *version) { [weakSelf showUpdateBanner:version]; });
-}
-
-- (void)showUpdateBanner:(NSString *)version
-{
-    if ([_availableVersion isEqualToString:version] && _updateBanner) return;
-    _availableVersion = version;
-    if (_updateBanner) {
-        [_contentStack removeArrangedSubview:_updateBanner];
-        [_updateBanner removeFromSuperview];
-        _updateBanner = nil;
-    }
-    UIButtonConfiguration *cfg = [UIButtonConfiguration tintedButtonConfiguration];
-    cfg.title = WQLocalizedFormat(@"WQ Files %@ is available", version);
-    cfg.image = [UIImage systemImageNamed:@"arrow.down.circle"];
-    cfg.imagePadding = 8;
-    cfg.cornerStyle = UIButtonConfigurationCornerStyleLarge;
-    __weak typeof(self) weakSelf = self;
-    UIButton *button = [UIButton buttonWithConfiguration:cfg primaryAction:[UIAction actionWithHandler:^(UIAction *a) {
-        typeof(self) me = weakSelf;
-        if (me) wq_open_update(me, [a.sender isKindOfClass:UIView.class] ? a.sender : nil, version);
-    }]];
-    button.translatesAutoresizingMaskIntoConstraints = NO;
-    [button.heightAnchor constraintEqualToConstant:46].active = YES;
-    _updateBanner = button;
-    NSUInteger index = [_contentStack.arrangedSubviews indexOfObject:_heroView];
-    if (index == NSNotFound) index = 0;
-    [_contentStack insertArrangedSubview:button atIndex:index + 1];
 }
 
 @end
@@ -10312,6 +10190,12 @@ static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void
 @interface WQInstalledViewController : UITableViewController <UIDocumentPickerDelegate, UISearchResultsUpdating>
 - (NSArray<NSString *> *)visiblePaths;
 - (void)showCreatePatchAlertPrivate:(BOOL)isPrivate;
+- (void)prepareLibrary;
+- (void)deletePatchAtPath:(NSString *)path completion:(void (^)(BOOL deleted))completion;
+- (BOOL)patchAtPathHasUnchangedSignature:(NSString *)path;
+- (void)updatePatchInformation:(NSDictionary *)information
+                         state:(NSDictionary *)state
+                       forPath:(NSString *)path;
 @end
 
 @interface WQInstalledViewController ()
@@ -10323,6 +10207,9 @@ static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void
                           packageID:(NSString *)packageID;
 - (void)reloadPatches;
 - (void)reloadPatchesWithCompletion:(void (^)(BOOL installed))completion
+                          packageID:(NSString *)packageID;
+- (void)reloadPatchesRefreshingPath:(NSString *)path
+                         completion:(void (^)(BOOL installed))completion
                           packageID:(NSString *)packageID;
 - (void)patchUnlockPasswordDidChange:(UITextField *)field;
 - (void)loadPatchRulesAtPath:(NSString *)path password:(NSString *)password source:(UIView *)source;
@@ -10343,7 +10230,16 @@ static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void
 - (void)presentPickerForExtensions:(NSArray<NSString *> *)extensions;
 @end
 
-static NSDictionary<NSString *, NSDictionary<NSString *, id> *> *wq_patch_application_target_map(void);
+static NSDictionary<NSString *, NSDictionary<NSString *, id> *> *wq_patch_application_target_map(
+    NSDictionary<NSString *, NSDictionary<NSString *, id> *> *dataContainers,
+    NSDictionary<NSString *, id> *launchServicesSnapshot
+);
+static NSDictionary<NSString *, NSDictionary<NSString *, id> *> *wq_patch_data_container_target_map_from_snapshot(
+    NSDictionary<NSString *, id> *launchServicesSnapshot
+);
+static NSDictionary<NSString *, NSDictionary<NSString *, id> *> *wq_patch_app_group_target_map_from_snapshot(
+    NSDictionary<NSString *, id> *launchServicesSnapshot
+);
 static NSDictionary<NSString *, NSDictionary<NSString *, id> *> *wq_patch_data_container_target_map(void);
 static NSDictionary<NSString *, NSDictionary<NSString *, id> *> *wq_patch_app_group_target_map(void);
 
@@ -10358,6 +10254,78 @@ static BOOL wq_patch_container_path_is_directory(NSString *path)
 {
     struct stat info;
     return path.length && lstat(path.fileSystemRepresentation, &info) == 0 && S_ISDIR(info.st_mode);
+}
+
+static BOOL wq_patch_container_path_has_root_shape(NSString *path, NSString *root)
+{
+    NSArray<NSString *> *rootComponents = root.pathComponents;
+    NSArray<NSString *> *pathComponents = path.pathComponents;
+    if (pathComponents.count != rootComponents.count + 1 ||
+        ![[pathComponents subarrayWithRange:NSMakeRange(0, rootComponents.count)]
+            isEqualToArray:rootComponents]) {
+        return NO;
+    }
+    return [NSUUID UUIDFromString:pathComponents.lastObject] != nil;
+}
+
+static BOOL wq_patch_container_path_has_supported_shape(NSString *path, BOOL *isAppGroup)
+{
+    NSString *canonical = wq_patch_canonical_container_path(path);
+    BOOL applicationShape = wq_patch_container_path_has_root_shape(
+        canonical, @"/private/var/mobile/Containers/Data/Application"
+    );
+    BOOL appGroupShape = wq_patch_container_path_has_root_shape(
+        canonical, @"/private/var/mobile/Containers/Shared/AppGroup"
+    );
+    if (applicationShape == appGroupShape) return NO;
+    if (isAppGroup) *isAppGroup = appGroupShape;
+    return YES;
+}
+
+static NSString *wq_patch_structural_container_for_path(NSString *path, BOOL isDirectory)
+{
+    NSString *candidate = isDirectory ? path : path.stringByDeletingLastPathComponent;
+    while (candidate.length > 1) {
+        NSString *canonical = wq_patch_canonical_container_path(candidate);
+        if (wq_patch_container_path_has_supported_shape(canonical, NULL)) return canonical;
+        NSString *parent = candidate.stringByDeletingLastPathComponent;
+        if ([candidate isEqualToString:parent]) break;
+        candidate = parent;
+    }
+    return nil;
+}
+
+static BOOL wq_patch_container_root_matches_target(NSString *path,
+                                                  NSString *identifier,
+                                                  NSDictionary<NSString *, id> *launchServicesSnapshot,
+                                                  BOOL *isAppGroup)
+{
+    if (!path.length || !identifier.length || [identifier hasPrefix:@"systemgroup."]) return NO;
+    NSString *canonical = wq_patch_canonical_container_path(path);
+    BOOL pathIsAppGroup = NO;
+    if (!wq_patch_container_path_has_supported_shape(canonical, &pathIsAppGroup) ||
+        !wq_patch_container_path_is_directory(canonical)) {
+        return NO;
+    }
+
+    NSDictionary<NSString *, NSString *> *appGroupFoldersByPath =
+        launchServicesSnapshot[@"appGroupFolders"];
+    NSDictionary<NSString *, NSString *> *containerBundleIDs =
+        launchServicesSnapshot[@"containerBundleIDs"];
+    NSDictionary<NSString *, NSString *> *bundleContainerBundleIDs =
+        launchServicesSnapshot[@"bundleContainerBundleIDs"];
+    NSString *actualGroupID = appGroupFoldersByPath[canonical];
+    NSString *actualBundleID = containerBundleIDs[canonical] ?: bundleContainerBundleIDs[canonical];
+    BOOL groupIdentityMatches = [actualGroupID isEqualToString:identifier];
+    BOOL applicationIdentityMatches = [actualBundleID isEqualToString:identifier];
+    if (groupIdentityMatches == applicationIdentityMatches ||
+        groupIdentityMatches != pathIsAppGroup ||
+        groupIdentityMatches != [identifier hasPrefix:@"group."]) {
+        return NO;
+    }
+
+    if (isAppGroup) *isAppGroup = pathIsAppGroup;
+    return YES;
 }
 
 static NSDictionary<NSString *, id> *wq_patch_target_record(
@@ -10425,12 +10393,69 @@ static NSDictionary<NSString *, NSDictionary<NSString *, id> *> *wq_patch_data_c
     return [targets copy];
 }
 
-static NSDictionary<NSString *, NSDictionary<NSString *, id> *> *wq_patch_application_target_map(void)
+static NSDictionary<NSString *, NSDictionary<NSString *, id> *> *
+wq_patch_data_container_target_map_from_snapshot(NSDictionary<NSString *, id> *launchServicesSnapshot)
 {
-    wq_load_display_names();
+    NSString *applicationRoot = @"/private/var/mobile/Containers/Data/Application/";
+    NSString *extensionRoot = @"/private/var/mobile/Containers/Data/PluginKitPlugin/";
+    NSArray<NSString *> *listedPaths = launchServicesSnapshot[@"containerPaths"];
+    NSDictionary<NSString *, NSString *> *bundleIDsByPath =
+        launchServicesSnapshot[@"containerBundleIDs"];
+    NSMutableDictionary<NSString *, NSMutableOrderedSet<NSString *> *> *pathsByBundleID =
+        [NSMutableDictionary new];
+    for (NSString *listedPath in listedPaths) {
+        NSString *path = wq_patch_canonical_container_path(listedPath);
+        BOOL isApplication = [path hasPrefix:applicationRoot];
+        BOOL isExtension = [path hasPrefix:extensionRoot];
+        if ((!isApplication && !isExtension) || !wq_patch_container_path_is_directory(path)) continue;
+        NSString *bundleID = bundleIDsByPath[path];
+        if (!bundleID.length || [bundleID hasPrefix:@"group."] ||
+            [bundleID hasPrefix:@"systemgroup."]) {
+            continue;
+        }
+        NSMutableOrderedSet<NSString *> *paths = pathsByBundleID[bundleID];
+        if (!paths) {
+            paths = [NSMutableOrderedSet new];
+            pathsByBundleID[bundleID] = paths;
+        }
+        [paths addObject:path];
+    }
+
+    NSMutableDictionary<NSString *, NSDictionary<NSString *, id> *> *targets = [NSMutableDictionary new];
+    for (NSString *bundleID in pathsByBundleID) {
+        NSArray<NSString *> *candidates = [pathsByBundleID[bundleID].array
+            sortedArrayUsingComparator:^NSComparisonResult(NSString *left, NSString *right) {
+                BOOL leftIsApplication = [left hasPrefix:applicationRoot];
+                BOOL rightIsApplication = [right hasPrefix:applicationRoot];
+                if (leftIsApplication != rightIsApplication) {
+                    return leftIsApplication ? NSOrderedAscending : NSOrderedDescending;
+                }
+                return [left compare:right];
+            }];
+        NSString *path = candidates.firstObject;
+        BOOL isExtension = [path hasPrefix:extensionRoot];
+        targets[bundleID] = wq_patch_target_record(
+            bundleID,
+            wq_display_name(bundleID) ?: bundleID,
+            path,
+            isExtension ? @"App Extension" : @"Application",
+            candidates
+        );
+    }
+    return [targets copy];
+}
+
+static NSDictionary<NSString *, NSDictionary<NSString *, id> *> *wq_patch_application_target_map(
+    NSDictionary<NSString *, NSDictionary<NSString *, id> *> *dataContainers,
+    NSDictionary<NSString *, id> *launchServicesSnapshot
+)
+{
+    NSArray<NSString *> *bundlePaths = launchServicesSnapshot[@"bundleContainers"];
+    NSDictionary<NSString *, NSString *> *bundleIDsByPath =
+        launchServicesSnapshot[@"bundleContainerBundleIDs"];
     NSMutableSet<NSString *> *installedBundleIDs = [NSMutableSet new];
-    for (NSString *bundlePath in wq_ls_bundle_containers()) {
-        NSString *bundleID = wq_bundle_id_for_container(bundlePath);
+    for (NSString *bundlePath in bundlePaths) {
+        NSString *bundleID = bundleIDsByPath[bundlePath];
         if (bundleID.length &&
             ![bundleID hasPrefix:@"group."] &&
             ![bundleID hasPrefix:@"systemgroup."]) {
@@ -10438,8 +10463,6 @@ static NSDictionary<NSString *, NSDictionary<NSString *, id> *> *wq_patch_applic
         }
     }
 
-    NSDictionary<NSString *, NSDictionary<NSString *, id> *> *dataContainers =
-        wq_patch_data_container_target_map();
     NSMutableDictionary<NSString *, NSDictionary<NSString *, id> *> *targets = [NSMutableDictionary new];
     for (NSString *bundleID in installedBundleIDs) {
         NSDictionary *target = dataContainers[bundleID];
@@ -10483,14 +10506,85 @@ static NSDictionary<NSString *, NSDictionary<NSString *, id> *> *wq_patch_app_gr
     return [targets copy];
 }
 
+static NSDictionary<NSString *, NSDictionary<NSString *, id> *> *
+wq_patch_app_group_target_map_from_snapshot(NSDictionary<NSString *, id> *launchServicesSnapshot)
+{
+    NSDictionary<NSString *, NSString *> *folders = launchServicesSnapshot[@"appGroupFolders"];
+    NSMutableDictionary<NSString *, NSMutableOrderedSet<NSString *> *> *pathsByGroupID =
+        [NSMutableDictionary new];
+    [folders enumerateKeysAndObjectsUsingBlock:^(NSString *listedPath, NSString *groupID,
+                                                  BOOL *__unused stop) {
+        if (![groupID hasPrefix:@"group."] || [groupID hasPrefix:@"systemgroup."] ||
+            groupID.length <= 6) {
+            return;
+        }
+        NSString *path = wq_patch_canonical_container_path(listedPath);
+        BOOL isAppGroup = NO;
+        if (!wq_patch_container_path_has_supported_shape(path, &isAppGroup) || !isAppGroup ||
+            !wq_patch_container_path_is_directory(path)) {
+            return;
+        }
+        NSMutableOrderedSet<NSString *> *paths = pathsByGroupID[groupID];
+        if (!paths) {
+            paths = [NSMutableOrderedSet new];
+            pathsByGroupID[groupID] = paths;
+        }
+        [paths addObject:path];
+    }];
+
+    NSMutableDictionary<NSString *, NSDictionary<NSString *, id> *> *targets = [NSMutableDictionary new];
+    for (NSString *groupID in pathsByGroupID) {
+        NSArray<NSString *> *candidates = pathsByGroupID[groupID].array;
+        targets[groupID] = wq_patch_target_record(
+            groupID,
+            groupID,
+            candidates.firstObject,
+            @"App Group",
+            candidates
+        );
+    }
+    return [targets copy];
+}
+
 static NSString *wq_patch_resolved_app_group_container_for_identifier(NSString *groupID)
 {
     if (![groupID hasPrefix:@"group."] || [groupID hasPrefix:@"systemgroup."]) return nil;
     NSArray<NSString *> *candidates = wq_patch_app_group_target_map()[groupID][@"containerCandidates"];
     for (NSString *path in candidates) {
-        if (![wq_group_id_for_container(path) isEqualToString:groupID] ||
+        BOOL isAppGroup = NO;
+        if (!wq_patch_container_path_has_supported_shape(path, &isAppGroup) ||
+            !isAppGroup ||
+            ![wq_group_id_for_container(path) isEqualToString:groupID] ||
             ![wq_container_label(path) isEqualToString:groupID] ||
             !wq_patch_container_path_is_directory(path)) {
+            continue;
+        }
+        return path;
+    }
+    return nil;
+}
+
+static NSString *wq_patch_resolved_application_container_for_identifier(
+    NSString *bundleID,
+    NSDictionary<NSString *, NSDictionary<NSString *, id> *> *applications
+)
+{
+    if (!bundleID.length || [bundleID hasPrefix:@"group."] ||
+        [bundleID hasPrefix:@"systemgroup."]) {
+        return nil;
+    }
+    NSDictionary *target = applications[bundleID];
+    if (![target[@"type"] isEqualToString:@"Application"]) return nil;
+    NSArray<NSString *> *candidates = target[@"containerCandidates"];
+    if (!candidates.count && [target[@"container"] isKindOfClass:NSString.class]) {
+        candidates = @[target[@"container"]];
+    }
+    for (NSString *path in candidates) {
+        BOOL isAppGroup = YES;
+        if (!wq_patch_container_path_has_supported_shape(path, &isAppGroup) ||
+            isAppGroup ||
+            !wq_patch_container_path_is_directory(path) ||
+            ![wq_bundle_id_for_container(path) isEqualToString:bundleID]) {
             continue;
         }
         return path;
@@ -10725,8 +10819,6 @@ static NSDictionary<NSString *, NSString *> *wq_patch_application_containers(
     }
     NSDictionary<NSString *, NSDictionary<NSString *, id> *> *applications =
         wq_patch_data_container_target_map();
-    NSDictionary<NSString *, NSDictionary<NSString *, id> *> *groups =
-        wq_patch_app_group_target_map();
     NSMutableDictionary<NSString *, NSString *> *containers = [NSMutableDictionary new];
     for (NSString *bundleID in bundleIDs) {
         if (![bundleID isKindOfClass:NSString.class] || [bundleID hasPrefix:@"systemgroup."]) {
@@ -10734,9 +10826,9 @@ static NSDictionary<NSString *, NSString *> *wq_patch_application_containers(
             return nil;
         }
         BOOL isGroup = [bundleID hasPrefix:@"group."];
-        NSDictionary *target = (isGroup ? groups : applications)[bundleID];
-        NSString *container = target[@"container"];
-        if (isGroup) container = wq_patch_app_group_container_for_identifier(bundleID);
+        NSString *container = isGroup
+            ? wq_patch_app_group_container_for_identifier(bundleID)
+            : wq_patch_resolved_application_container_for_identifier(bundleID, applications);
         if (!container.length) {
             if (failure) *failure = [bundleID hasPrefix:@"group."]
                 ? @"The App Group is not present or WQ Files cannot obtain authorized access to its container."
@@ -10757,7 +10849,7 @@ static NSArray<NSDictionary *> *wq_patch_target_details(NSArray<NSString *> *bun
         BOOL isGroup = [bundleID hasPrefix:@"group."];
         NSString *container = isGroup
             ? wq_patch_resolved_app_group_container_for_identifier(bundleID)
-            : applications[bundleID][@"container"];
+            : wq_patch_resolved_application_container_for_identifier(bundleID, applications);
         NSDictionary *access = isGroup
             ? wq_patch_app_group_access_for_identifier(bundleID, YES)
             : wq_patch_container_access_report(container, YES);
@@ -11008,6 +11100,8 @@ static NSString *wq_patch_display_name(NSString *path, NSDictionary *info)
     NSDictionary<NSString *, NSDictionary<NSString *, id> *> *_targetDetailsByID;
     NSMutableOrderedSet<NSString *> *_selectedBundleIDs;
     NSString *_sourceContainer;
+    NSString *_sourceBundleID;
+    BOOL _sourceIsAppGroup;
     NSArray<NSString *> *_selectedPaths;
     NSString *_projectName;
     NSString *_author;
@@ -11015,9 +11109,11 @@ static NSString *wq_patch_display_name(NSString *path, NSDictionary *info)
     BOOL _targetsLoading;
     NSString *_targetLoadError;
     NSUInteger _targetLoadGeneration;
+    NSUInteger _targetSelectionGeneration;
     BOOL _isPrivate;
     void (^_completion)(NSString *, NSString *, NSArray<NSString *> *, NSDictionary<NSString *, NSString *> *, BOOL, NSString *);
-    void (^_fileCompletion)(NSString *, NSString *, NSString *, NSArray<NSString *> *, BOOL, NSString *);
+    void (^_fileCompletion)(NSString *, NSString *, NSArray<NSString *> *, NSString *, BOOL,
+                            NSString *, NSArray<NSString *> *, BOOL, NSString *);
 }
 
 - (instancetype)initWithBundleIDs:(NSArray<NSString *> *)bundleIDs
@@ -11042,7 +11138,8 @@ static NSString *wq_patch_display_name(NSString *path, NSDictionary *info)
                    selectedPaths:(NSArray<NSString *> *)selectedPaths
                         isPrivate:(BOOL)isPrivate
                         completion:(void (^)(NSString *, NSString *, NSArray<NSString *> *, NSDictionary<NSString *, NSString *> *, BOOL, NSString *))completion
-                    fileCompletion:(void (^)(NSString *, NSString *, NSString *, NSArray<NSString *> *, BOOL, NSString *))fileCompletion
+                   fileCompletion:(void (^)(NSString *, NSString *, NSArray<NSString *> *, NSString *, BOOL,
+                                            NSString *, NSArray<NSString *> *, BOOL, NSString *))fileCompletion
 {
     if ((self = [super initWithStyle:UITableViewStyleInsetGrouped])) {
         _availableBundleIDs = [bundleIDs copy];
@@ -11108,63 +11205,107 @@ static NSString *wq_patch_display_name(NSString *path, NSDictionary *info)
 - (void)loadAvailableTargets
 {
     NSUInteger generation = ++_targetLoadGeneration;
+    NSUInteger selectionGeneration = _targetSelectionGeneration;
+    _targetsLoading = YES;
+    _targetLoadError = nil;
     __weak typeof(self) weakSelf = self;
     NSArray<NSString *> *selectedIDs = _selectedBundleIDs.array;
     NSString *sourceContainer = [_sourceContainer copy];
     BOOL hasFileCompletion = _fileCompletion != nil;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        wq_load_display_names();
-        NSDictionary<NSString *, NSDictionary<NSString *, id> *> *applications =
-            wq_patch_application_target_map();
-        NSDictionary<NSString *, NSDictionary<NSString *, id> *> *dataContainers =
-            wq_patch_data_container_target_map();
-        NSDictionary<NSString *, NSDictionary<NSString *, id> *> *groups =
-            wq_patch_app_group_target_map();
-        NSMutableDictionary<NSString *, NSDictionary<NSString *, id> *> *targetDetails =
-            [applications mutableCopy];
-        [targetDetails addEntriesFromDictionary:groups];
-        NSArray<NSString *> *appIDs = [applications.allKeys
-            sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
-        NSArray<NSString *> *groupIDs = [groups.allKeys
-            sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
-        NSMutableOrderedSet<NSString *> *validSelection = [NSMutableOrderedSet new];
-        for (NSString *selectedID in selectedIDs) {
-            if (!targetDetails[selectedID] && hasFileCompletion && sourceContainer.length) {
-                BOOL isGroup = [selectedID hasPrefix:@"group."];
-                NSString *sourceID = isGroup
-                    ? wq_group_id_for_container(sourceContainer)
-                    : wq_bundle_id_for_container(sourceContainer);
-                if ([sourceID isEqualToString:selectedID] &&
-                    wq_patch_container_path_is_directory(sourceContainer)) {
-                    NSDictionary *sourceTarget = isGroup
-                        ? groups[selectedID] : dataContainers[selectedID];
-                    NSString *path = wq_patch_canonical_container_path(sourceContainer);
-                    targetDetails[selectedID] = wq_patch_target_record(
-                        selectedID,
-                        sourceTarget[@"name"] ?: (isGroup ? selectedID : (wq_display_name(selectedID) ?: selectedID)),
-                        path,
-                        sourceTarget[@"type"] ?: (isGroup ? @"App Group" : @"App Extension"),
-                        @[path]
-                    );
-                }
+        NSDictionary<NSString *, id> *launchServicesSnapshot =
+            wq_ls_target_discovery_snapshot();
+        dispatch_group_t targetMapGroup = dispatch_group_create();
+        dispatch_queue_t discoveryQueue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        __block NSDictionary<NSString *, NSDictionary<NSString *, id> *> *dataContainers = nil;
+        __block NSDictionary<NSString *, NSDictionary<NSString *, id> *> *applications = nil;
+        __block NSDictionary<NSString *, NSDictionary<NSString *, id> *> *groups = nil;
+        dispatch_group_async(targetMapGroup, discoveryQueue, ^{
+            dataContainers = wq_patch_data_container_target_map_from_snapshot(launchServicesSnapshot);
+            applications = wq_patch_application_target_map(dataContainers, launchServicesSnapshot);
+        });
+        dispatch_group_async(targetMapGroup, discoveryQueue, ^{
+            groups = wq_patch_app_group_target_map_from_snapshot(launchServicesSnapshot);
+        });
+        dispatch_group_notify(targetMapGroup, discoveryQueue, ^{
+            NSMutableDictionary<NSString *, NSDictionary<NSString *, id> *> *targetDetails =
+                [applications mutableCopy];
+            [targetDetails addEntriesFromDictionary:groups];
+            NSMutableArray<NSString *> *appIDs = [[applications.allKeys
+                sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)] mutableCopy];
+            NSMutableArray<NSString *> *groupIDs = [[groups.allKeys
+                sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)] mutableCopy];
+            NSString *canonicalSourceContainer = sourceContainer.length
+                ? wq_patch_canonical_container_path(sourceContainer) : nil;
+            NSDictionary<NSString *, NSString *> *appGroupFoldersByPath =
+                launchServicesSnapshot[@"appGroupFolders"];
+            NSDictionary<NSString *, NSString *> *containerBundleIDs =
+                launchServicesSnapshot[@"containerBundleIDs"];
+            NSString *sourceID = canonicalSourceContainer.length
+                ? (appGroupFoldersByPath[canonicalSourceContainer] ?:
+                    containerBundleIDs[canonicalSourceContainer])
+                : nil;
+            BOOL sourceIsAppGroup = NO;
+            BOOL sourceRootIsValid = hasFileCompletion && sourceID.length &&
+                wq_patch_container_root_matches_target(
+                    canonicalSourceContainer,
+                    sourceID,
+                    launchServicesSnapshot,
+                    &sourceIsAppGroup
+                );
+            NSString *sourceError = nil;
+            if (hasFileCompletion && !sourceRootIsValid) {
+                sourceError = WQLocalizedNullable(
+                    @"WQ Files cannot obtain authorized access to the selected container."
+                );
             }
-            if (targetDetails[selectedID]) [validSelection addObject:selectedID];
-        }
-        NSString *loadError = wq_display_names_loaded()
-            ? nil : WQLocalizedNullable(@"Access check failed");
-        dispatch_async(dispatch_get_main_queue(), ^{
-            WQPatchCreateViewController *strongSelf = weakSelf;
-            if (!strongSelf || strongSelf->_targetLoadGeneration != generation ||
-                strongSelf.isBeingDismissed || strongSelf.navigationController.isBeingDismissed ||
-                !strongSelf.viewIfLoaded.window) return;
-            strongSelf->_availableBundleIDs = appIDs;
-            strongSelf->_availableAppGroupIDs = groupIDs;
-            strongSelf->_targetDetailsByID = [targetDetails copy];
-            strongSelf->_selectedBundleIDs = validSelection;
-            strongSelf->_targetsLoading = NO;
-            strongSelf->_targetLoadError = loadError;
-            [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(1, 2)]
-                                withRowAnimation:UITableViewRowAnimationAutomatic];
+            if (sourceRootIsValid) {
+                NSDictionary *sourceTarget =
+                    sourceIsAppGroup ? groups[sourceID] : dataContainers[sourceID];
+                NSMutableArray<NSString *> *sourceTypeIDs = sourceIsAppGroup ? groupIDs : appIDs;
+                if (![sourceTypeIDs containsObject:sourceID]) {
+                    [sourceTypeIDs addObject:sourceID];
+                    [sourceTypeIDs sortUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+                }
+                targetDetails[sourceID] = wq_patch_target_record(
+                    sourceID,
+                    sourceTarget[@"name"] ?: (sourceIsAppGroup
+                        ? sourceID : (wq_display_name(sourceID) ?: sourceID)),
+                    canonicalSourceContainer,
+                    sourceIsAppGroup ? @"App Group" : @"Application",
+                    @[canonicalSourceContainer]
+                );
+            }
+            NSString *loadError = sourceError ?: (wq_display_names_loaded()
+                ? nil : WQLocalizedNullable(@"Access check failed"));
+            dispatch_async(dispatch_get_main_queue(), ^{
+                WQPatchCreateViewController *strongSelf = weakSelf;
+                if (!strongSelf || strongSelf->_targetLoadGeneration != generation ||
+                    !strongSelf->_targetsLoading || strongSelf.isBeingDismissed ||
+                    strongSelf.navigationController.isBeingDismissed ||
+                    !strongSelf.viewIfLoaded.window) return;
+                NSArray<NSString *> *selectionToPreserve =
+                    strongSelf->_targetSelectionGeneration == selectionGeneration
+                        ? selectedIDs : strongSelf->_selectedBundleIDs.array;
+                NSMutableOrderedSet<NSString *> *validSelection = [NSMutableOrderedSet new];
+                if (sourceRootIsValid) [validSelection addObject:sourceID];
+                for (NSString *selectedID in selectionToPreserve) {
+                    if (targetDetails[selectedID]) [validSelection addObject:selectedID];
+                }
+                strongSelf->_availableBundleIDs = appIDs;
+                strongSelf->_availableAppGroupIDs = groupIDs;
+                strongSelf->_targetDetailsByID = [targetDetails copy];
+                strongSelf->_selectedBundleIDs = validSelection;
+                if (sourceRootIsValid) {
+                    strongSelf->_sourceContainer = canonicalSourceContainer;
+                    strongSelf->_sourceBundleID = sourceID;
+                    strongSelf->_sourceIsAppGroup = sourceIsAppGroup;
+                }
+                strongSelf->_targetsLoading = NO;
+                strongSelf->_targetLoadError = loadError;
+                [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(1, 2)]
+                                    withRowAnimation:UITableViewRowAnimationAutomatic];
+            });
         });
     });
 
@@ -11398,6 +11539,7 @@ static NSString *wq_patch_display_name(NSString *path, NSDictionary *info)
             NSArray<NSString *> *preserved = appGroup
                 ? [self selectedApplicationBundleIDs]
                 : [self selectedAppGroupIDs];
+            self->_targetSelectionGeneration++;
             self->_selectedBundleIDs = [NSMutableOrderedSet orderedSetWithArray:preserved];
             [self->_selectedBundleIDs addObjectsFromArray:bundleIDs];
             NSMutableDictionary<NSString *, NSDictionary<NSString *, id> *> *targetDetails =
@@ -11457,6 +11599,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
 - (void)createPatch
 {
     if (_targetsLoading) return;
+    if (_fileCompletion && _targetLoadError.length) {
+        wq_alert(self, @"New Patch", WQVerbatim(_targetLoadError));
+        return;
+    }
     if (_targetLoadError.length && !_targetDetailsByID.count) {
         wq_alert(self, @"New Patch", WQVerbatim(_targetLoadError));
         return;
@@ -11468,12 +11614,19 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
         return;
     }
     if (_fileCompletion && _sourceContainer.length && _selectedPaths.count) {
-        if (!_selectedBundleIDs.count) {
-            wq_alert(self, @"App Group", @"WQ Files cannot obtain authorized access to the selected container.");
+        NSString *sourceID = _sourceBundleID;
+        if (!_selectedBundleIDs.count ||
+            !sourceID.length ||
+            ![_selectedBundleIDs containsObject:sourceID]) {
+            wq_alert(self, @"New Patch",
+                     @"WQ Files cannot obtain authorized access to the selected container.");
             return;
         }
-        _fileCompletion(_projectName, _author, _sourceContainer,
-                        _selectedPaths, _isPrivate, _password);
+        NSMutableOrderedSet<NSString *> *bundleIDs =
+            [NSMutableOrderedSet orderedSetWithObject:sourceID];
+        [bundleIDs addObjectsFromArray:_selectedBundleIDs.array];
+        _fileCompletion(_projectName, _author, bundleIDs.array, sourceID, _sourceIsAppGroup,
+                        _sourceContainer, _selectedPaths, _isPrivate, _password);
         return;
     }
     if (_completion) {
@@ -11605,9 +11758,17 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
 
 @end
 
+static BOOL wq_patch_status_can_restore(NSDictionary *status)
+{
+    return [status[@"canRestore"] boolValue] &&
+        ![status[@"state"] isEqualToString:@"failed"];
+}
+
 @interface WQPatchDetailsViewController : UITableViewController
 - (instancetype)initWithPath:(NSString *)path
                     password:(NSString *)password
+                 information:(NSDictionary *)information
+                      status:(NSDictionary *)status
                        owner:(WQInstalledViewController *)owner;
 - (void)reloadStatus;
 - (BOOL)representsPatchAtPath:(NSString *)path;
@@ -11625,12 +11786,17 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
 
 - (instancetype)initWithPath:(NSString *)path
                     password:(NSString *)password
+                 information:(NSDictionary *)information
+                      status:(NSDictionary *)status
                        owner:(WQInstalledViewController *)owner
 {
     if ((self = [super initWithStyle:UITableViewStyleInsetGrouped])) {
         _path = [path copy];
         _password = [password copy];
+        _information = [information copy];
+        _status = [status copy];
         _owner = owner;
+        _loading = information == nil;
     }
     return self;
 }
@@ -11648,8 +11814,16 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
     self.tableView.estimatedRowHeight = 76;
     self.tableView.backgroundColor = UIColor.systemGroupedBackgroundColor;
     wq_prism_install_background(self);
-    self.title = WQLocalizedNullable(@"Loading Patch");
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
+    if (_information) {
+        _loading = NO;
+        self.title = _information[@"name"] ?: _path.lastPathComponent;
+        [self.tableView reloadData];
+        if (!_status) [self reloadStatus];
+        return;
+    }
+
+    self.title = WQLocalizedNullable(@"Loading Patch");
     _loading = YES;
     [self.tableView reloadData];
     __weak typeof(self) weakSelf = self;
@@ -11679,19 +11853,30 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
 - (void)viewWillAppear:(BOOL)animated
 {
     [super viewWillAppear:animated];
-    [self reloadStatus];
+    if (_owner && ![_owner patchAtPathHasUnchangedSignature:_path]) {
+        [_owner reloadPatches];
+        [self.navigationController popViewControllerAnimated:NO];
+        wq_alert(_owner, @"File",
+                 WQLocalizedNullable(@"The file changed while it was being read. Open it again."));
+    }
 }
 
 - (void)reloadStatus
 {
     if (!_information) return;
+    if (_owner && ![_owner patchAtPathHasUnchangedSignature:_path]) {
+        [_owner reloadPatches];
+        [self.navigationController popViewControllerAnimated:NO];
+        return;
+    }
     _status = @{@"state": @"loading", @"detail": WQLocalizedNullable(@"Checking patch state…")};
     [self.tableView reloadData];
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *error = nil;
         NSArray<NSString *> *bundleIDs = self->_information[@"bundleIdentifiers"] ?: @[];
-        NSArray<NSDictionary *> *targetDetails = wq_patch_target_details(bundleIDs);
+        NSArray<NSDictionary *> *targetDetails = self->_information[@"patchTargets"]
+            ?: wq_patch_target_details(bundleIDs);
         NSString *targetFailure = nil;
         NSDictionary<NSString *, NSString *> *containers =
             wq_patch_application_containers(bundleIDs, &targetFailure);
@@ -11721,11 +11906,20 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
         dispatch_async(dispatch_get_main_queue(), ^{
             WQPatchDetailsViewController *strongSelf = weakSelf;
             if (!strongSelf) return;
+            if (strongSelf->_owner &&
+                ![strongSelf->_owner patchAtPathHasUnchangedSignature:strongSelf->_path]) {
+                [strongSelf->_owner reloadPatches];
+                [strongSelf.navigationController popViewControllerAnimated:NO];
+                return;
+            }
             NSMutableDictionary *information = [strongSelf->_information mutableCopy];
             information[@"patchTargets"] = targetDetails;
             strongSelf->_information = information;
             strongSelf->_status = status ?: @{@"state": @"unavailable",
                                                @"detail": error.localizedDescription ?: @"Installation state could not be inspected."};
+            [strongSelf->_owner updatePatchInformation:strongSelf->_information
+                                                  state:strongSelf->_status
+                                                forPath:strongSelf->_path];
             [strongSelf.tableView reloadData];
         });
     });
@@ -11740,6 +11934,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
         if (![target[@"available"] boolValue]) return NO;
     }
     return YES;
+}
+
+- (BOOL)canRestorePatch
+{
+    return wq_patch_status_can_restore(_status);
 }
 
 - (NSString *)applyBlockedReason
@@ -11788,13 +11987,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
         );
         [confirm addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
         [confirm addAction:wq_alert_action(@"Delete", UIAlertActionStyleDestructive, ^(UIAlertAction *__unused a) {
-            NSError *error = nil;
-            if ([WQPatchManager deletePatchWithPath:self->_path error:&error]) {
-                [self.navigationController popViewControllerAnimated:YES];
-                [self->_owner reloadPatches];
-            } else {
-                wq_alert(self, @"Delete Failed", WQVerbatim(error.localizedDescription ?: @"Unknown error"));
-            }
+            WQInstalledViewController *owner = self->_owner;
+            if (!owner) return;
+            __weak typeof(self) weakSelf = self;
+            [owner deletePatchAtPath:self->_path completion:^(BOOL deleted) {
+                if (deleted) [weakSelf.navigationController popViewControllerAnimated:YES];
+            }];
         })];
         [self presentViewController:confirm animated:YES completion:nil];
     }
@@ -11809,7 +12007,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
 {
     if (!_information) return 1;
     if (section == 0) return 3;
-    return 3 + ([_status[@"canRestore"] boolValue] ? 1 : 0);
+    return 3 + ([self canRestorePatch] ? 1 : 0);
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section
@@ -11984,13 +12182,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
                 ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
             return cell;
         }
-        BOOL canRestore = [_status[@"canRestore"] boolValue];
+        BOOL canRestore = [self canRestorePatch];
         NSInteger exportRow = canRestore ? 3 : 2;
         if (canRestore && indexPath.row == 2) {
             cell.textLabel.text = WQLocalizedNullable(@"Restore Patch");
-            cell.textLabel.textColor = wq_theme_accent();
+            cell.textLabel.textColor = UIColor.systemRedColor;
             cell.imageView.image = [UIImage systemImageNamed:@"arrow.uturn.backward"];
-            cell.imageView.tintColor = wq_theme_accent();
+            cell.imageView.tintColor = UIColor.systemRedColor;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             return cell;
@@ -12040,10 +12238,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
     if (indexPath.section == 1) {
         if (indexPath.row == 1) {
             if ([self canApplyPatch]) action = @"Apply Patch";
-        } else if ([_status[@"canRestore"] boolValue] && indexPath.row == 2) {
+        } else if ([self canRestorePatch] && indexPath.row == 2) {
             action = @"Restore Patch";
         } else {
-            NSInteger exportRow = [_status[@"canRestore"] boolValue] ? 3 : 2;
+            NSInteger exportRow = [self canRestorePatch] ? 3 : 2;
             if (indexPath.row == exportRow) action = @"Export .3105";
         }
     }
@@ -12760,11 +12958,16 @@ static char kWQPatchUnlockActionKey;
     NSMutableArray<NSString *> *_patchPaths;
     NSDictionary<NSString *, NSDictionary *> *_patchStates;
     NSDictionary<NSString *, NSDictionary *> *_patchInfo;
+    NSDictionary<NSString *, NSDictionary *> *_patchFileSignatures;
     UISearchController *_search;
     NSString *_query;
     BOOL _isLoading;
+    BOOL _hasLoadedPatches;
+    BOOL _legacyPackagesMigrated;
     NSUInteger _loadGeneration;
     NSString *_lastMigrationError;
+    NSString *_patchLoadError;
+    NSMutableSet<NSString *> *_deletingPatchPaths;
 }
 
 - (instancetype)init
@@ -12773,8 +12976,10 @@ static char kWQPatchUnlockActionKey;
         _patchPaths = [NSMutableArray new];
         _patchStates = @{};
         _patchInfo = @{};
+        _patchFileSignatures = @{};
         _query = @"";
         _isLoading = NO;
+        _deletingPatchPaths = [NSMutableSet new];
     }
     return self;
 }
@@ -12818,22 +13023,32 @@ static char kWQPatchUnlockActionKey;
             [weakSelf presentPickerForExtensions:@[@"3105pass"]];
         }]
     ]];
-    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+    UIBarButtonItem *addItem = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
                                menu:addMenu];
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+    UIBarButtonItem *settingsItem = [[UIBarButtonItem alloc]
         initWithImage:[UIImage systemImageNamed:@"gearshape"]
         style:UIBarButtonItemStylePlain
         target:self
         action:@selector(openPatchSettings)];
-    self.navigationItem.rightBarButtonItem.accessibilityLabel = WQLocalizedNullable(@"Settings");
+    settingsItem.accessibilityLabel = WQLocalizedNullable(@"Settings");
+    self.navigationItem.rightBarButtonItems = @[addItem, settingsItem];
     _search = [[UISearchController alloc] initWithSearchResultsController:nil];
     _search.searchResultsUpdater = self;
     _search.obscuresBackgroundDuringPresentation = NO;
     _search.searchBar.placeholder = WQLocalizedNullable(@"Search patches");
     self.navigationItem.searchController = _search;
     self.navigationItem.hidesSearchBarWhenScrolling = NO;
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(refreshPatchesWhenActive)
+                                               name:UIApplicationDidBecomeActiveNotification
+                                             object:nil];
     [self updateEmptyState];
+}
+
+- (void)refreshPatchesWhenActive
+{
+    if (_hasLoadedPatches) [self reloadPatches];
 }
 
 - (void)openPatchSettings
@@ -12851,14 +13066,14 @@ static char kWQPatchUnlockActionKey;
     [self presentViewController:navigation animated:YES completion:nil];
 }
 
-- (void)createPatchFromEmptyState
+- (void)importPatchFromEmptyState
 {
-    [self showCreatePatchAlertPrivate:NO];
+    [self presentPickerForExtensions:@[@"3105", @"3105pass"]];
 }
 
 - (void)updateEmptyState
 {
-    if (_isLoading || [self visiblePaths].count) {
+    if (_isLoading || _patchLoadError.length || [self visiblePaths].count) {
         if (wq_prism_enabled()) {
             self.tableView.backgroundColor = UIColor.clearColor;
         } else {
@@ -12927,7 +13142,7 @@ static char kWQPatchUnlockActionKey;
         UIButton *create = [UIButton buttonWithConfiguration:configuration
                                                primaryAction:[UIAction actionWithHandler:
             ^(UIAction *__unused action) {
-                [weakSelf createPatchFromEmptyState];
+                [weakSelf importPatchFromEmptyState];
             }]];
         create.accessibilityHint = WQLocalizedNullable(@"Create or import a patch to get started.");
         [stack addArrangedSubview:create];
@@ -12936,24 +13151,19 @@ static char kWQPatchUnlockActionKey;
     NSMutableArray<NSLayoutConstraint *> *constraints = [NSMutableArray arrayWithArray:@[
         [card.leadingAnchor constraintEqualToAnchor:container.leadingAnchor constant:24],
         [card.trailingAnchor constraintEqualToAnchor:container.trailingAnchor constant:-24],
-        [card.topAnchor constraintEqualToAnchor:container.topAnchor constant:44],
-        [card.bottomAnchor constraintLessThanOrEqualToAnchor:container.bottomAnchor constant:-20],
+        [card.centerYAnchor constraintEqualToAnchor:container.centerYAnchor],
         [stack.leadingAnchor constraintGreaterThanOrEqualToAnchor:card.contentView.leadingAnchor constant:28],
         [stack.trailingAnchor constraintLessThanOrEqualToAnchor:card.contentView.trailingAnchor constant:-28],
         [stack.centerXAnchor constraintEqualToAnchor:card.contentView.centerXAnchor],
         [stack.centerYAnchor constraintEqualToAnchor:card.contentView.centerYAnchor],
-        [stack.topAnchor constraintGreaterThanOrEqualToAnchor:card.contentView.topAnchor constant:34],
-        [stack.bottomAnchor constraintLessThanOrEqualToAnchor:card.contentView.bottomAnchor constant:-34],
+        [stack.topAnchor constraintEqualToAnchor:card.contentView.topAnchor constant:34],
+        [stack.bottomAnchor constraintEqualToAnchor:card.contentView.bottomAnchor constant:-34],
         [title.widthAnchor constraintEqualToAnchor:card.contentView.widthAnchor constant:-56]
     ]];
     if (subtitle.text.length) {
         [constraints addObject:[subtitle.widthAnchor
             constraintEqualToAnchor:card.contentView.widthAnchor constant:-56]];
     }
-    NSLayoutConstraint *minimumCardHeight =
-        [card.heightAnchor constraintGreaterThanOrEqualToAnchor:container.heightAnchor multiplier:0.42];
-    minimumCardHeight.priority = UILayoutPriorityDefaultHigh;
-    [constraints addObject:minimumCardHeight];
     [NSLayoutConstraint activateConstraints:constraints];
     wq_set_table_background_content(self.tableView, container);
 }
@@ -12961,7 +13171,37 @@ static char kWQPatchUnlockActionKey;
 - (void)viewWillAppear:(BOOL)animated
 {
     [super viewWillAppear:animated];
+    if (_hasLoadedPatches) [self reloadPatches];
+    else [self prepareLibrary];
+}
+
+- (void)prepareLibrary
+{
+    if (_hasLoadedPatches || _isLoading) return;
     [self reloadPatches];
+}
+
+- (NSDictionary<NSString *, NSNumber *> *)fileSignatureForPatchAtPath:(NSString *)path
+{
+    struct stat value;
+    if (lstat(path.fileSystemRepresentation, &value) != 0) return nil;
+    return @{
+        @"device": @(value.st_dev),
+        @"inode": @(value.st_ino),
+        @"mode": @(value.st_mode),
+        @"size": @(value.st_size),
+        @"modifiedSeconds": @(value.st_mtimespec.tv_sec),
+        @"modifiedNanoseconds": @(value.st_mtimespec.tv_nsec),
+        @"changedSeconds": @(value.st_ctimespec.tv_sec),
+        @"changedNanoseconds": @(value.st_ctimespec.tv_nsec)
+    };
+}
+
+- (BOOL)patchAtPathHasUnchangedSignature:(NSString *)path
+{
+    NSDictionary *cached = _patchFileSignatures[path];
+    NSDictionary *current = [self fileSignatureForPatchAtPath:path];
+    return cached && current && [cached isEqualToDictionary:current];
 }
 
 - (void)reloadPatches
@@ -12972,42 +13212,119 @@ static char kWQPatchUnlockActionKey;
 - (void)reloadPatchesWithCompletion:(void (^)(BOOL installed))completion
                           packageID:(NSString *)packageID
 {
-    _isLoading = YES;
-    [self updateEmptyState];
+    [self reloadPatchesRefreshingPath:nil completion:completion packageID:packageID];
+}
+
+- (void)reloadPatchesRefreshingPath:(NSString *)refreshingPath
+                         completion:(void (^)(BOOL installed))completion
+                          packageID:(NSString *)packageID
+{
+    BOOL firstLoad = !_hasLoadedPatches;
+    if (firstLoad) {
+        _isLoading = YES;
+        _patchLoadError = nil;
+        [self updateEmptyState];
+        [self.tableView reloadData];
+    }
+
     NSUInteger generation = ++_loadGeneration;
-    [self.tableView reloadData];
+    BOOL shouldMigrate = !_legacyPackagesMigrated;
+    NSDictionary<NSString *, NSDictionary *> *previousInfo = [_patchInfo copy];
+    NSDictionary<NSString *, NSDictionary *> *previousStates = [_patchStates copy];
+    NSDictionary<NSString *, NSDictionary *> *previousSignatures = [_patchFileSignatures copy];
+    NSSet<NSString *> *forcedPaths = refreshingPath.length
+        ? [NSSet setWithObject:refreshingPath] : [NSSet set];
+
+    __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        WQInstalledViewController *strongSelf = weakSelf;
+        if (!strongSelf) return;
+
         NSError *migrationError = nil;
-        NSArray<NSString *> *migratedPackages =
-            [WQPatchManager migrateLegacyPackagesWithError:&migrationError];
-        if (!migratedPackages) {
+        NSArray<NSString *> *migratedPackages = shouldMigrate
+            ? [WQPatchManager migrateLegacyPackagesWithError:&migrationError] : @[];
+        if (shouldMigrate && !migratedPackages) {
             wq_log(@"patch: legacy package migration failed: %@",
                    migrationError.localizedDescription ?: @"Unknown error");
         } else if (migratedPackages.count) {
             wq_log(@"patch: migrated %lu legacy package(s)",
                    (unsigned long)migratedPackages.count);
         }
-        NSURL *documents = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory
-                                                                  inDomains:NSUserDomainMask].firstObject;
+
+        NSFileManager *fileManager = NSFileManager.defaultManager;
+        NSError *directoryError = nil;
+        NSURL *documents = [fileManager URLForDirectory:NSDocumentDirectory
+                                               inDomain:NSUserDomainMask
+                                      appropriateForURL:nil
+                                                 create:YES
+                                                  error:&directoryError];
         NSURL *root = [documents URLByAppendingPathComponent:@"Patches" isDirectory:YES];
-        NSArray<NSURL *> *urls = [NSFileManager.defaultManager contentsOfDirectoryAtURL:root
-                                                              includingPropertiesForKeys:@[NSURLIsDirectoryKey]
-                                                                                 options:0
-                                                                                   error:nil] ?: @[];
+        if (documents &&
+            ![fileManager createDirectoryAtURL:root
+                   withIntermediateDirectories:YES
+                                    attributes:nil
+                                         error:&directoryError]) {
+            root = nil;
+        }
+        NSArray<NSURL *> *urls = root
+            ? [fileManager contentsOfDirectoryAtURL:root
+                         includingPropertiesForKeys:nil
+                                            options:0
+                                              error:&directoryError]
+            : nil;
+        if (!urls) {
+            NSError *loadError = directoryError ?: [NSError errorWithDomain:@"WQPatchUI"
+                                                                        code:20
+                                                                    userInfo:@{
+                NSLocalizedDescriptionKey: @"The installed patch directory could not be read."
+            }];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                WQInstalledViewController *current = weakSelf;
+                if (!current || current->_loadGeneration != generation) return;
+                current->_isLoading = NO;
+                if (!current->_hasLoadedPatches) {
+                    current->_patchLoadError = loadError.localizedDescription;
+                    [current updateEmptyState];
+                    [current.tableView reloadData];
+                } else {
+                    wq_alert(current, @"Installed", WQVerbatim(loadError.localizedDescription));
+                }
+                if (completion) completion(NO);
+            });
+            return;
+        }
+
         NSMutableArray<NSString *> *paths = [NSMutableArray new];
+        NSMutableDictionary<NSString *, NSDictionary *> *signatures = [NSMutableDictionary new];
         for (NSURL *url in urls) {
-            NSString *ext = url.pathExtension.lowercaseString;
-            if ([ext isEqualToString:@"3105"] || [ext isEqualToString:@"3105pass"] ||
-                [ext isEqualToString:@"tendies"]) {
-                [paths addObject:url.path];
+            NSString *extension = url.pathExtension.lowercaseString;
+            if (![extension isEqualToString:@"3105"] &&
+                ![extension isEqualToString:@"3105pass"] &&
+                ![extension isEqualToString:@"tendies"]) {
+                continue;
             }
+            NSDictionary *signature = [strongSelf fileSignatureForPatchAtPath:url.path];
+            if (!signature) continue;
+            [paths addObject:url.path];
+            signatures[url.path] = signature;
         }
         [paths sortUsingSelector:@selector(caseInsensitiveCompare:)];
+
         NSMutableDictionary<NSString *, NSDictionary *> *states = [NSMutableDictionary new];
         NSMutableDictionary<NSString *, NSDictionary *> *infos = [NSMutableDictionary new];
         for (NSString *path in paths) {
-            NSString *extension = path.pathExtension.lowercaseString;
-            if ([extension isEqualToString:@"tendies"]) continue;
+            NSDictionary *signature = signatures[path];
+            NSDictionary *previousSignature = previousSignatures[path];
+            BOOL unchanged = ![forcedPaths containsObject:path] &&
+                previousSignature &&
+                [signature isEqualToDictionary:previousSignature];
+            if (unchanged) {
+                if (previousInfo[path]) infos[path] = previousInfo[path];
+                if (previousStates[path]) states[path] = previousStates[path];
+                continue;
+            }
+
+            if ([path.pathExtension.lowercaseString isEqualToString:@"tendies"]) continue;
             NSError *inspectError = nil;
             NSDictionary *info = [WQPatchManager inspectPatchWithPath:path error:&inspectError];
             if (!info) {
@@ -13015,12 +13332,16 @@ static char kWQPatchUnlockActionKey;
                                  @"detail": inspectError.localizedDescription ?: @"Package validation failed."};
                 continue;
             }
-            infos[path] = info;
             if ([info[@"isPasswordProtected"] boolValue]) {
+                infos[path] = info;
                 states[path] = @{@"state": @"protected", @"detail": @"Enter its password to inspect target files."};
                 continue;
             }
-            NSArray<NSString *> *bundles = info[@"bundleIdentifiers"];
+            NSArray<NSString *> *bundles = info[@"bundleIdentifiers"] ?: @[];
+            NSMutableDictionary *preparedInfo = [info mutableCopy];
+            preparedInfo[@"patchTargets"] = wq_patch_target_details(bundles);
+            infos[path] = [preparedInfo copy];
+
             NSString *targetFailure = nil;
             NSDictionary<NSString *, NSString *> *containers =
                 wq_patch_application_containers(bundles, &targetFailure);
@@ -13048,26 +13369,36 @@ static char kWQPatchUnlockActionKey;
             else states[path] = @{@"state": @"unavailable",
                                   @"detail": error.localizedDescription ?: @"Installation state could not be inspected."};
         }
+
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (self->_loadGeneration != generation) {
+            WQInstalledViewController *current = weakSelf;
+            if (!current) return;
+            if (current->_loadGeneration != generation) {
                 if (completion) {
-                    [self reloadPatchesWithCompletion:completion packageID:packageID];
+                    [current reloadPatchesRefreshingPath:refreshingPath
+                                              completion:completion
+                                               packageID:packageID];
                 }
                 return;
             }
-            self->_patchPaths = paths;
-            self->_patchInfo = infos;
-            self->_isLoading = NO;
-            self->_patchStates = states;
-            [self updateEmptyState];
-            [self.tableView reloadData];
+            current->_patchPaths = paths;
+            current->_patchInfo = infos;
+            current->_patchStates = states;
+            current->_patchFileSignatures = signatures;
+            current->_hasLoadedPatches = YES;
+            current->_isLoading = NO;
+            current->_patchLoadError = nil;
+            if (shouldMigrate && migratedPackages) current->_legacyPackagesMigrated = YES;
+            [current updateEmptyState];
+            [current.tableView reloadData];
+
             NSString *migrationMessage = migrationError.localizedDescription;
             if (migrationMessage.length &&
-                ![self->_lastMigrationError isEqualToString:migrationMessage]) {
-                self->_lastMigrationError = migrationMessage;
-                wq_alert(self, @"Patch Migration", WQVerbatim(migrationMessage));
+                ![current->_lastMigrationError isEqualToString:migrationMessage]) {
+                current->_lastMigrationError = migrationMessage;
+                wq_alert(current, @"Patch Migration", WQVerbatim(migrationMessage));
             } else if (!migrationMessage.length) {
-                self->_lastMigrationError = nil;
+                current->_lastMigrationError = nil;
             }
             if (completion) {
                 BOOL installed = NO;
@@ -13096,6 +13427,73 @@ static char kWQPatchUnlockActionKey;
     return result;
 }
 
+- (void)updatePatchInformation:(NSDictionary *)information
+                         state:(NSDictionary *)state
+                       forPath:(NSString *)path
+{
+    if (![self patchAtPathHasUnchangedSignature:path]) {
+        [self reloadPatches];
+        return;
+    }
+    if (![_patchPaths containsObject:path]) return;
+    NSMutableDictionary *infos = [_patchInfo mutableCopy];
+    NSMutableDictionary *states = [_patchStates mutableCopy];
+    infos[path] = information;
+    states[path] = state;
+    _patchInfo = [infos copy];
+    _patchStates = [states copy];
+    NSUInteger row = [[self visiblePaths] indexOfObject:path];
+    if (row != NSNotFound) {
+        [self.tableView reloadRowsAtIndexPaths:@[[NSIndexPath indexPathForRow:row inSection:0]]
+                              withRowAnimation:UITableViewRowAnimationNone];
+    }
+}
+
+- (void)deletePatchAtPath:(NSString *)path completion:(void (^)(BOOL deleted))completion
+{
+    NSString *extension = path.pathExtension.lowercaseString;
+    if (![extension isEqualToString:@"3105"] && ![extension isEqualToString:@"3105pass"]) {
+        if (completion) completion(NO);
+        return;
+    }
+    if (![_patchPaths containsObject:path]) {
+        if (completion) completion(NO);
+        return;
+    }
+    if ([_deletingPatchPaths containsObject:path]) {
+        if (completion) completion(NO);
+        return;
+    }
+    [_deletingPatchPaths addObject:path];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *error = nil;
+        BOOL deleted = [WQPatchManager deletePatchWithPath:path error:&error];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self->_deletingPatchPaths removeObject:path];
+            if (deleted) {
+                ++self->_loadGeneration;
+                [self->_patchPaths removeObject:path];
+                NSMutableDictionary *infos = [self->_patchInfo mutableCopy];
+                NSMutableDictionary *states = [self->_patchStates mutableCopy];
+                NSMutableDictionary *signatures = [self->_patchFileSignatures mutableCopy];
+                [infos removeObjectForKey:path];
+                [states removeObjectForKey:path];
+                [signatures removeObjectForKey:path];
+                self->_patchInfo = [infos copy];
+                self->_patchStates = [states copy];
+                self->_patchFileSignatures = [signatures copy];
+                [self updateEmptyState];
+                [self.tableView reloadData];
+            } else {
+                wq_alert(self, @"Delete Failed",
+                         WQVerbatim(error.localizedDescription ?: @"Unknown error"));
+                [self reloadPatches];
+            }
+            if (completion) completion(deleted);
+        });
+    });
+}
+
 - (void)updateSearchResultsForSearchController:(UISearchController *)searchController
 {
     _query = searchController.searchBar.text ?: @"";
@@ -13106,7 +13504,7 @@ static char kWQPatchUnlockActionKey;
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
 {
     NSArray *visible = [self visiblePaths];
-    if (_isLoading) return 1;
+    if (_isLoading || (!_hasLoadedPatches && _patchLoadError.length)) return 1;
     if (!visible.count) return 0;
     return visible.count;
 }
@@ -13116,6 +13514,15 @@ static char kWQPatchUnlockActionKey;
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"WQInstalledPatch"]
         ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"WQInstalledPatch"];
     NSArray *visible = [self visiblePaths];
+    if (!_hasLoadedPatches && _patchLoadError.length && !_isLoading) {
+        cell.textLabel.text = WQLocalizedNullable(@"Installed");
+        cell.detailTextLabel.text = WQVerbatim(_patchLoadError);
+        cell.imageView.image = [UIImage systemImageNamed:@"exclamationmark.triangle"];
+        cell.imageView.tintColor = UIColor.systemOrangeColor;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
+    }
     if (_isLoading) {
         cell.textLabel.text = WQLocalizedNullable(@"Loading");
         cell.detailTextLabel.text = WQLocalizedNullable(@"Inspecting patch files and transaction state.");
@@ -13175,12 +13582,38 @@ static char kWQPatchUnlockActionKey;
     return cell;
 }
 
+- (UISwipeActionsConfiguration *)tableView:(UITableView *__unused)tableView
+    trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    NSArray<NSString *> *visible = [self visiblePaths];
+    if (_isLoading || indexPath.row >= visible.count) return nil;
+    NSString *path = visible[indexPath.row];
+    NSString *extension = path.pathExtension.lowercaseString;
+    if (![extension isEqualToString:@"3105"] && ![extension isEqualToString:@"3105pass"]) {
+        return nil;
+    }
+    UIContextualAction *deleteAction = [UIContextualAction
+        contextualActionWithStyle:UIContextualActionStyleDestructive
+                            title:WQLocalizedNullable(@"Delete")
+                          handler:^(UIContextualAction *__unused action,
+                                    UIView *__unused sourceView,
+                                    void (^completionHandler)(BOOL)) {
+        [self deletePatchAtPath:path completion:completionHandler];
+    }];
+    deleteAction.image = [UIImage systemImageNamed:@"trash"];
+    UISwipeActionsConfiguration *configuration =
+        [UISwipeActionsConfiguration configurationWithActions:@[deleteAction]];
+    configuration.performsFirstActionWithFullSwipe = NO;
+    return configuration;
+}
+
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
 {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     NSArray *visible = [self visiblePaths];
     if (!visible.count || indexPath.row >= (NSInteger)visible.count) return;
     NSString *path = visible[indexPath.row];
+    if ([_deletingPatchPaths containsObject:path]) return;
     UIView *source = [tableView cellForRowAtIndexPath:indexPath];
     if ([path.pathExtension.lowercaseString isEqualToString:@"tendies"]) {
         [self showPatchMenuAt:path source:source];
@@ -13487,6 +13920,12 @@ static char kWQPatchUnlockActionKey;
 
 - (void)showPatchDetailsAtPath:(NSString *)path source:(UIView *)source
 {
+    if (![self patchAtPathHasUnchangedSignature:path]) {
+        [self reloadPatches];
+        wq_alert(self, @"File",
+                 WQLocalizedNullable(@"The file changed while it was being read. Open it again."));
+        return;
+    }
     NSDictionary *info = _patchInfo[path];
     if (!info) {
         wq_alert(self, @"Patch Operation Failed", @"Invalid or unsupported patch package.");
@@ -13511,6 +13950,12 @@ static char kWQPatchUnlockActionKey;
                     NSDictionary *details = [WQPatchManager inspectPatchWithPath:path
                                                                          password:password
                                                                             error:&error];
+                    if (details) {
+                        NSMutableDictionary *preparedDetails = [details mutableCopy];
+                        preparedDetails[@"patchTargets"] =
+                            wq_patch_target_details(details[@"bundleIdentifiers"] ?: @[]);
+                        details = [preparedDetails copy];
+                    }
                     dispatch_async(dispatch_get_main_queue(), ^{
                         [loading dismissViewControllerAnimated:YES completion:^{
                             if (!details) {
@@ -13521,6 +13966,8 @@ static char kWQPatchUnlockActionKey;
                             WQPatchDetailsViewController *controller =
                                 [[WQPatchDetailsViewController alloc] initWithPath:path
                                                                           password:password
+                                                                       information:details
+                                                                            status:nil
                                                                              owner:weakSelf];
                             [weakSelf.navigationController pushViewController:controller animated:YES];
                         }];
@@ -13534,6 +13981,8 @@ static char kWQPatchUnlockActionKey;
     WQPatchDetailsViewController *controller =
         [[WQPatchDetailsViewController alloc] initWithPath:path
                                                   password:@""
+                                               information:info
+                                                    status:_patchStates[path]
                                                      owner:self];
     [self.navigationController pushViewController:controller animated:YES];
 }
@@ -13574,7 +14023,7 @@ static char kWQPatchUnlockActionKey;
         [self askBundleAndPasswordFor:path restoring:NO source:source];
     })];
     NSDictionary *stateInfo = _patchStates[path];
-    if ([stateInfo[@"canRestore"] boolValue]) {
+    if (wq_patch_status_can_restore(stateInfo)) {
         [sheet addAction:wq_alert_action(@"Restore Patch…", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
             [self askBundleAndPasswordFor:path restoring:YES source:source];
         })];
@@ -13910,12 +14359,18 @@ static char kWQPatchUnlockActionKey;
                                                     error:&error];
             }
             dispatch_async(dispatch_get_main_queue(), ^{
-                [self reloadPatches];
+                BOOL hasDetails = NO;
                 for (UIViewController *controller in self.navigationController.viewControllers) {
                     if ([controller isKindOfClass:WQPatchDetailsViewController.class]) {
                         WQPatchDetailsViewController *details = (WQPatchDetailsViewController *)controller;
-                        if ([details representsPatchAtPath:path]) [details reloadStatus];
+                        if ([details representsPatchAtPath:path]) {
+                            hasDetails = YES;
+                            [details reloadStatus];
+                        }
                     }
+                }
+                if (!hasDetails) {
+                    [self reloadPatchesRefreshingPath:path completion:nil packageID:nil];
                 }
                 NSString *detail = ok
                     ? (hidesMetadata
@@ -14370,6 +14825,7 @@ static char kWQPatchUnlockActionKey;
         image:[UIImage systemImageNamed:@"clock.arrow.circlepath"] tag:4];
 
     self.viewControllers = @[homeNav, appsNav, installedNav, cleanNav, vaultNav];
+    [installed prepareLibrary];
     self.selectedIndex = 0;
     self.delegate = self;
     self.tabBar.tintColor = wq_theme_accent();
@@ -14446,10 +14902,8 @@ static char kWQPatchUnlockActionKey;
     // A failed startup check waits here until the start screen is in front
     // with nothing presented over it.
     NSArray<WQHealthCheck *> *_pendingHealthFailure;
-    BOOL _sawStartup;
     BOOL _healthRetryScheduled;
     NSDictionary *_reopenFolder;   // the last folder, opened once the startup check passed
-    NSString *_availableVersion;   // a newer release on GitHub
 }
 
 - (void)didReceiveMemoryWarning
@@ -14508,21 +14962,15 @@ static char kWQPatchUnlockActionKey;
     [super viewDidAppear:animated];
     [self presentPendingHealthFailure];
     if (wq_startup_checked) {
-        if (!_sawStartup) {   // built by a design switch: the banner is per screen
-            _sawStartup = YES;
-            [self checkForUpdate];
-        }
         // Back on the start screen: nothing to reopen next time.
         _reopenFolder = nil;
         [NSUserDefaults.standardUserDefaults removeObjectForKey:kWQLastFolderPref];
         return;
     }
     wq_startup_checked = YES;
-    _sawStartup = YES;
     NSDictionary *last = [NSUserDefaults.standardUserDefaults dictionaryForKey:kWQLastFolderPref];
     if (![NSUserDefaults.standardUserDefaults boolForKey:kWQReopenOffPref] && [last[@"path"] isKindOfClass:NSString.class])
         _reopenFolder = last;
-    [self checkForUpdate];
     _checkingAccess = YES;
     // A spinner in the bar while it runs: unlike a text row, it doesn't move
     // the list when it goes away.
@@ -14566,37 +15014,6 @@ static char kWQPatchUnlockActionKey;
     NSDictionary *last = _reopenFolder;
     _reopenFolder = nil;
     wq_start_screen_reopen(self, last);
-}
-
-// Check for Updates: at most every 12 hours, one request for the public
-// source.json on GitHub (no data about the device is sent). A newer version
-// shows a banner at the top of the start screen.
-- (void)checkForUpdate
-{
-    __weak typeof(self) weakSelf = self;
-    wq_check_for_update(^(NSString *version) { [weakSelf showUpdateBanner:version]; });
-}
-
-- (void)showUpdateBanner:(NSString *)version
-{
-    if ([_availableVersion isEqualToString:version]) return;
-    _availableVersion = version;
-    UIButtonConfiguration *config = [UIButtonConfiguration tintedButtonConfiguration];
-    config.title = WQLocalizedFormat(@"WQ Files %@ is available", version);
-    config.image = [UIImage systemImageNamed:@"arrow.down.circle"];
-    config.imagePadding = 8;
-    config.cornerStyle = UIButtonConfigurationCornerStyleLarge;
-    __weak typeof(self) weakSelf = self;
-    UIButton *button = [UIButton buttonWithConfiguration:config primaryAction:[UIAction actionWithHandler:^(UIAction *a) {
-        typeof(self) me = weakSelf;
-        if (me) wq_open_update(me, [a.sender isKindOfClass:UIView.class] ? a.sender : nil, version);
-    }]];
-    CGFloat width = self.tableView.bounds.size.width ?: self.view.bounds.size.width;
-    UIView *box = [[UIView alloc] initWithFrame:CGRectMake(0, 0, width, 60)];
-    button.frame = CGRectMake(16, 8, width - 32, 44);
-    button.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    [box addSubview:button];
-    self.tableView.tableHeaderView = box;
 }
 
 // Idle: the start screen is the visible screen, the app is active and

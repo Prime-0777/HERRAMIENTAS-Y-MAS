@@ -216,7 +216,7 @@ class DeclaredTypeTests(unittest.TestCase):
         self.assertIn("createPatchWithContainer", main)
         self.assertIn("WQPatchCreateViewController", main)
         self.assertIn("createPatchWithBundleIDs", main)
-        self.assertIn("wq_patch_application_target_map()", main)
+        self.assertIn("wq_patch_application_target_map(dataContainers, launchServicesSnapshot)", main)
         self.assertIn("tableView.allowsMultipleSelection = YES", main)
         self.assertIn('@"Project name"', main)
         self.assertIn('@"Author (optional)"', main)
@@ -242,6 +242,368 @@ class DeclaredTypeTests(unittest.TestCase):
             '[NSString stringWithFormat:@"%@\\n%@", path.lastPathComponent, targets]',
             main,
         )
+
+    def test_home_author_credit_matches_kolbicz_button_type_and_is_red(self):
+        main = (ROOT / "main.m").read_text(encoding="utf-8")
+        home_start = main.index("@implementation WQPrismHomeViewController")
+        home_end = main.index("@implementation WQHotdogCarrierPicker", home_start)
+        home = main[home_start:home_end]
+        footer_start = home.index("- (UIView *)buildFooter")
+        footer_end = home.index("\n- (", footer_start + 1)
+        footer = home[footer_start:footer_end]
+
+        kolbicz_start = footer.index("UIButtonConfiguration *xcfg")
+        kolbicz_end = footer.index("UIButton *x =", kolbicz_start)
+        kolbicz = footer[kolbicz_start:kolbicz_end]
+        myk_start = footer.index("UIButtonConfiguration *mykCfg")
+        myk_end = footer.index("UIButton *myk =", myk_start)
+        myk = footer[myk_start:myk_end]
+
+        self.assertIn('xcfg.title = @"@_kolbicz";', kolbicz)
+        self.assertIn("UIButtonConfiguration plainButtonConfiguration", kolbicz)
+        self.assertIn("xcfg.buttonSize = UIButtonConfigurationSizeSmall", kolbicz)
+        self.assertIn("xcfg.baseForegroundColor = UIColor.secondaryLabelColor", kolbicz)
+        self.assertIn("mykCfg.title = wq_patch_credit_name();", myk)
+        self.assertIn("UIButtonConfiguration plainButtonConfiguration", myk)
+        self.assertIn("mykCfg.buttonSize = UIButtonConfigurationSizeSmall", myk)
+        self.assertIn("mykCfg.baseForegroundColor = UIColor.systemRedColor", myk)
+        self.assertNotIn("mykCfg.attributedTitle", myk)
+        self.assertNotIn("UIFontTextStyleCaption2", myk)
+
+        root_start = main.index("@implementation WQRootViewController")
+        root_footer = main.index("- (UIView *)authorFooter", root_start)
+        root_footer_end = main.index("\n- (", root_footer + 1)
+        self.assertIn("UIFontTextStyleCaption2", main[root_footer:root_footer_end])
+
+    def test_home_does_not_check_or_announce_upstream_updates(self):
+        main = (ROOT / "main.m").read_text(encoding="utf-8")
+        for obsolete_update_path in (
+            "source.json",
+            "wq_check_for_update",
+            "wq_open_update",
+            "checkForUpdate",
+            "showUpdateBanner",
+            "_updateBanner",
+            "_availableVersion",
+            "WQUpdateAvailable",
+            "WQUpdateCheckedAt",
+            "WQ Files %@ is available",
+        ):
+            with self.subTest(path=obsolete_update_path):
+                self.assertNotIn(obsolete_update_path, main)
+
+    def test_installed_empty_state_is_compact_and_imports_patch_packages(self):
+        main = (ROOT / "main.m").read_text(encoding="utf-8")
+        installed_start = main.index("@implementation WQInstalledViewController")
+        view_did_load_start = main.index("- (void)viewDidLoad", installed_start)
+        settings_start = main.index("- (void)openPatchSettings", view_did_load_start)
+        toolbar = main[view_did_load_start:settings_start]
+        self.assertIn(
+            "self.navigationItem.rightBarButtonItems = @[addItem, settingsItem];",
+            toolbar,
+        )
+        self.assertNotIn("self.navigationItem.leftBarButtonItem", toolbar)
+        self.assertIn('self.title = WQLocalizedNullable(@"Installed")', toolbar)
+        self.assertIn('self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever', toolbar)
+
+        import_start = main.index("- (void)importPatchFromEmptyState", settings_start)
+        import_end = main.index("- (void)updateEmptyState", import_start)
+        self.assertIn('presentPickerForExtensions:@[@"3105", @"3105pass"]', main[import_start:import_end])
+
+        empty_start = import_end
+        empty_end = main.index("- (void)viewWillAppear", empty_start)
+        empty_state = main[empty_start:empty_end]
+        self.assertIn("[card.leadingAnchor constraintEqualToAnchor:container.leadingAnchor constant:24]", empty_state)
+        self.assertIn("[card.trailingAnchor constraintEqualToAnchor:container.trailingAnchor constant:-24]", empty_state)
+        self.assertIn("[card.centerYAnchor constraintEqualToAnchor:container.centerYAnchor]", empty_state)
+        self.assertIn("[stack.topAnchor constraintEqualToAnchor:card.contentView.topAnchor constant:34]", empty_state)
+        self.assertIn("[stack.bottomAnchor constraintEqualToAnchor:card.contentView.bottomAnchor constant:-34]", empty_state)
+        self.assertNotIn("minimumCardHeight", empty_state)
+        self.assertIn("[weakSelf importPatchFromEmptyState]", empty_state)
+
+        self.assertIn("initForOpeningContentTypes:types asCopy:YES", main)
+        picker_start = main.index(
+            "- (void)documentPicker:(UIDocumentPickerViewController *)controller",
+            empty_end,
+        )
+        picker_end = main.index("- (void)validateAndInstallImportedPatchAtPendingPath:", picker_start)
+        picker_flow = main[picker_start:picker_end]
+        self.assertIn("importPatchWithSourcePath:source.path", picker_flow)
+        self.assertIn("validateAndInstallImportedPatchAtPendingPath:copy", picker_flow)
+        self.assertIn('wq_alert(self, @"Import Failed"', picker_flow)
+        picker_policy_start = main.index("- (void)presentPickerForExtensions:", settings_start)
+        picker_policy_end = main.index("- (void)documentPicker:", picker_policy_start)
+        self.assertIn("picker.allowsMultipleSelection = NO", main[picker_policy_start:picker_policy_end])
+        validation_start = main.index("- (void)validateAndInstallImportedPatchAtPendingPath:", picker_start)
+        validation_end = main.index("- (void)promptToValidateImportedPatchAtPath:", validation_start)
+        validation_flow = main[validation_start:validation_end]
+        self.assertIn("inspectPatchWithPath:copy", validation_flow)
+        self.assertIn('@"Invalid or unsupported patch package."', validation_flow)
+        install_start = main.index("- (void)validateImportedPatchAtPath:", validation_end)
+        install_end = main.index("- (void)showPatchDetailsAtPath:", install_start)
+        install_flow = main[install_start:install_end]
+        self.assertIn("validatePatchWithPath:copy", install_flow)
+        self.assertIn("reloadPatchesWithCompletion:", install_flow)
+
+    def test_installed_prewarms_reuses_changed_files_and_swipes_to_safe_delete(self):
+        main = (ROOT / "main.m").read_text(encoding="utf-8")
+        installed_start = main.index("@implementation WQInstalledViewController")
+        installed_end = main.index("\n@end", installed_start)
+        installed = main[installed_start:installed_end]
+
+        tabs_start = main.index("@implementation WQPrismTabController")
+        tabs_end = main.index("\n@end", tabs_start)
+        self.assertIn("[installed prepareLibrary]", main[tabs_start:tabs_end])
+
+        reload_start = installed.index("- (void)reloadPatchesRefreshingPath:")
+        reload_end = installed.index("- (NSArray<NSString *> *)visiblePaths", reload_start)
+        reload = installed[reload_start:reload_end]
+        self.assertIn("st_ctimespec.tv_nsec", installed)
+        self.assertIn("previousSignature &&", reload)
+        self.assertIn("if (unchanged)", reload)
+        self.assertIn("if (previousInfo[path]) infos[path] = previousInfo[path];", reload)
+        self.assertIn("if (previousStates[path]) states[path] = previousStates[path];", reload)
+        self.assertIn("inspectPatchWithPath:path", reload)
+        self.assertIn("reloadPatchesRefreshingPath:path", installed)
+        self.assertIn("UIApplicationDidBecomeActiveNotification", installed)
+
+        details_start = main.index("@implementation WQPatchDetailsViewController")
+        details_end = main.index("\n@end", details_start)
+        details = main[details_start:details_end]
+        details_load_start = details.index("- (void)viewDidLoad")
+        details_load_end = details.index("- (void)viewWillAppear", details_load_start)
+        details_load = details[details_load_start:details_load_end]
+        self.assertIn("if (_information)", details_load)
+        self.assertIn("if (!_status) [self reloadStatus];", details_load)
+        self.assertIn("information:info", installed)
+        self.assertIn("status:_patchStates[path]", installed)
+        self.assertIn("patchAtPathHasUnchangedSignature", details)
+
+        swipe_start = installed.index("- (UISwipeActionsConfiguration *)tableView:")
+        swipe_end = installed.index("- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:", swipe_start)
+        swipe = installed[swipe_start:swipe_end]
+        self.assertIn("UIContextualActionStyleDestructive", swipe)
+        self.assertIn('WQLocalizedNullable(@"Delete")', swipe)
+        self.assertIn("[self deletePatchAtPath:path completion:completionHandler]", swipe)
+        self.assertIn("configuration.performsFirstActionWithFullSwipe = NO", swipe)
+
+        delete_start = installed.index("- (void)deletePatchAtPath:")
+        delete_end = installed.index("- (void)updateSearchResultsForSearchController:", delete_start)
+        delete = installed[delete_start:delete_end]
+        self.assertIn("[WQPatchManager deletePatchWithPath:path error:&error]", delete)
+        self.assertIn("[self->_patchPaths removeObject:path]", delete)
+        self.assertIn("[infos removeObjectForKey:path]", delete)
+        self.assertIn("[states removeObjectForKey:path]", delete)
+
+        selection_start = installed.index("- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:")
+        selection_end = installed.index("- (void)showCreatePatchAlertPrivate:", selection_start)
+        self.assertIn("[self showPatchDetailsAtPath:path source:source]", installed[selection_start:selection_end])
+        self.assertIn('_patchLoadError.length && !_isLoading', installed)
+        self.assertIn('WQLocalizedNullable(@"Installed")', installed)
+        self.assertIn('WQVerbatim(_patchLoadError)', installed)
+        self.assertIn('@"invalid"', reload)
+        self.assertIn("[strongSelf reloadPatches]", installed)
+        self.assertIn("reloadPatchesWithCompletion:", installed)
+
+        manager = (ROOT / "WQPatch.swift").read_text(encoding="utf-8")
+        delete_storage_start = manager.index("@objc(deletePatchWithPath:error:)")
+        delete_storage_end = manager.index("private static func currentProject", delete_storage_start)
+        delete_storage = manager[delete_storage_start:delete_storage_end]
+        self.assertIn("url.deletingLastPathComponent().standardizedFileURL == documents", delete_storage)
+        self.assertIn("values.isRegularFile == true, values.isSymbolicLink != true", delete_storage)
+        self.assertIn("try fileManager.removeItem(at: url)", delete_storage)
+        self.assertNotIn("removeItem(at: documents)", delete_storage)
+
+    def test_new_patch_discovery_and_source_paths_use_authorized_roots(self):
+        main = (ROOT / "main.m").read_text(encoding="utf-8")
+        load_start = main.index("- (void)loadAvailableTargets")
+        load_end = main.index("- (NSInteger)numberOfSectionsInTableView", load_start)
+        load = main[load_start:load_end]
+        self.assertIn("dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)", load)
+        self.assertIn("wq_ls_target_discovery_snapshot()", load)
+        self.assertIn("wq_patch_data_container_target_map_from_snapshot(launchServicesSnapshot)", load)
+        self.assertEqual(load.count("wq_ls_target_discovery_snapshot()"), 1)
+        self.assertIn("wq_patch_application_target_map(dataContainers, launchServicesSnapshot)", load)
+        self.assertIn("wq_patch_app_group_target_map_from_snapshot(launchServicesSnapshot)", load)
+        self.assertIn("dispatch_get_main_queue()", load)
+        self.assertIn("dispatch_group_create()", load)
+        self.assertEqual(load.count("dispatch_group_async(targetMapGroup, discoveryQueue"), 2)
+        self.assertIn("dispatch_group_notify(targetMapGroup, discoveryQueue", load)
+        application_task_start = load.index("dispatch_group_async(targetMapGroup, discoveryQueue, ^{")
+        application_task_end = load.index("});", application_task_start)
+        app_group_task_start = load.index(
+            "dispatch_group_async(targetMapGroup, discoveryQueue, ^{",
+            application_task_end,
+        )
+        app_group_task_end = load.index("});", app_group_task_start)
+        self.assertIn(
+            "wq_patch_data_container_target_map_from_snapshot(launchServicesSnapshot)",
+            load[application_task_start:application_task_end],
+        )
+        self.assertIn(
+            "wq_patch_app_group_target_map_from_snapshot(launchServicesSnapshot)",
+            load[app_group_task_start:app_group_task_end],
+        )
+        self.assertIn("!strongSelf->_targetsLoading", load)
+        self.assertIn("strongSelf->_targetSelectionGeneration == selectionGeneration", load)
+        self.assertIn("self->_targetSelectionGeneration++", main)
+        self.assertIn("Containers/Data/Application", main)
+        self.assertIn("Containers/Shared/AppGroup", main)
+        self.assertIn("wq_patch_structural_container_for_path(itemPath, current.isDir)", main)
+        self.assertIn("wq_patch_container_root_matches_target(", main)
+        self.assertIn("groupIdentityMatches == applicationIdentityMatches", main)
+        self.assertIn("groupIdentityMatches != pathIsAppGroup", main)
+        self.assertIn("groupIdentityMatches != [identifier hasPrefix:@\"group.\"]", main)
+        self.assertIn("canonicalSourceContainer.length\n                ? (appGroupFoldersByPath", load)
+        self.assertIn("wq_patch_container_access_report(sourceContainer, NO)", main)
+        self.assertIn("sourceIsAppGroup:sourceIsAppGroup", main)
+        self.assertIn("sourceError ?: (wq_display_names_loaded()", load)
+        self.assertIn("strongSelf->_targetLoadError = loadError", load)
+        self.assertIn('cell.detailTextLabel.text = _targetLoadError', main)
+        create_start = main.index("- (void)createPatch\n{")
+        create_end = main.index("- (void)cancel", create_start)
+        create = main[create_start:create_end]
+        self.assertNotIn("wq_group_id_for_container", create)
+        self.assertNotIn("wq_bundle_id_for_container", create)
+        self.assertNotIn("wq_patch_container_root_matches_target", create)
+        menu_start = main.index("- (UIContextMenuConfiguration *)menuConfigurationForItem:")
+        menu_end = main.index("if (container.length)", menu_start)
+        menu = main[menu_start:menu_end]
+        self.assertNotIn("wq_container_label", menu)
+        self.assertNotIn("wq_patch_container_root_matches_target", menu)
+        self.assertIn(
+            "dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)",
+            main[main.index("fileCompletion:^(NSString *patchName"):],
+        )
+        file_completion_start = main.index("fileCompletion:^(NSString *patchName")
+        self.assertLess(
+            main.index("wq_ls_target_discovery_snapshot()", file_completion_start),
+            main.index("createPatchWithContainer:sourceContainer", file_completion_start),
+        )
+        data_map_start = main.index(
+            "wq_patch_data_container_target_map_from_snapshot(NSDictionary<NSString *, id> *launchServicesSnapshot)\n{"
+        )
+        data_map_end = main.index(
+            "static NSDictionary<NSString *, NSDictionary<NSString *, id> *> *wq_patch_application_target_map(",
+            data_map_start,
+        )
+        data_map = main[data_map_start:data_map_end]
+        self.assertIn('launchServicesSnapshot[@"containerPaths"]', data_map)
+        self.assertIn('launchServicesSnapshot[@"containerBundleIDs"]', data_map)
+        group_map_start = main.index(
+            "wq_patch_app_group_target_map_from_snapshot(NSDictionary<NSString *, id> *launchServicesSnapshot)\n{"
+        )
+        group_map_end = main.index(
+            "static NSString *wq_patch_resolved_app_group_container_for_identifier",
+            group_map_start,
+        )
+        group_map = main[group_map_start:group_map_end]
+        self.assertIn('launchServicesSnapshot[@"appGroupFolders"]', group_map)
+        self.assertIn("wq_patch_container_path_has_supported_shape", group_map)
+        services = (ROOT / "WQLaunchServices.m").read_text(encoding="utf-8")
+        snapshot_start = services.index("NSDictionary<NSString *, id> *wq_ls_target_discovery_snapshot(void)")
+        snapshot_end = services.index("\n}", snapshot_start)
+        snapshot = services[snapshot_start:snapshot_end]
+        self.assertIn("@synchronized (wq_ls_lock())", snapshot)
+        self.assertIn("wq_load_ls_names_locked()", snapshot)
+        for key in (
+            "containerPaths",
+            "containerBundleIDs",
+            "appGroupFolders",
+            "bundleContainers",
+            "bundleContainerBundleIDs",
+        ):
+            self.assertIn(f'@"{key}"', snapshot)
+        patch = (ROOT / "WQPatch.swift").read_text(encoding="utf-8")
+        self.assertIn("isAppGroup == bundleID.hasPrefix(\"group.\")", patch)
+        self.assertIn("sourceIsAppGroup == bundle.hasPrefix(\"group.\")", patch)
+        self.assertIn("forBundleIdentifier: bundle,\n            isAppGroup: sourceIsAppGroup", patch)
+        self.assertIn("testNewPatchSourceCreationBuildsRelativePackages", (
+            ROOT / "tests" / "WQPatchTests.swift"
+        ).read_text(encoding="utf-8"))
+        patch_tests = (ROOT / "tests" / "WQPatchTests.swift").read_text(encoding="utf-8")
+        self.assertIn("testNewPatchSourceClassificationRejectsAmbiguousApplicationIDs", patch_tests)
+        self.assertIn('bundleIdentifiers: ["group.com.example.patchtests"]', patch_tests)
+        self.assertIn("testNewPatchSourceCreationRejectsEscapesAndSymlinks", (
+            ROOT / "tests" / "WQPatchTests.swift"
+        ).read_text(encoding="utf-8"))
+
+    def test_apply_patch_resolves_only_engine_supported_container_roots(self):
+        main = (ROOT / "main.m").read_text(encoding="utf-8")
+        group_start = main.index(
+            "static NSString *wq_patch_resolved_app_group_container_for_identifier("
+        )
+        app_start = main.index(
+            "static NSString *wq_patch_resolved_application_container_for_identifier(",
+            group_start,
+        )
+        app_end = main.index(
+            "static NSDictionary<NSString *, id> *wq_patch_container_access_report(",
+            app_start,
+        )
+        group_resolver = main[group_start:app_start]
+        app_resolver = main[app_start:app_end]
+        self.assertIn("wq_patch_container_path_has_supported_shape(path, &isAppGroup)", group_resolver)
+        self.assertIn("!isAppGroup", group_resolver)
+        self.assertIn('target[@"type"] isEqualToString:@"Application"', app_resolver)
+        self.assertIn("wq_patch_container_path_has_supported_shape(path, &isAppGroup)", app_resolver)
+        self.assertIn("isAppGroup ||", app_resolver)
+        self.assertIn("wq_bundle_id_for_container(path)", app_resolver)
+
+        resolver_start = main.index(
+            "static NSDictionary<NSString *, NSString *> *wq_patch_application_containers("
+        )
+        resolver_end = main.index(
+            "static NSArray<NSDictionary *> *wq_patch_target_details(",
+            resolver_start,
+        )
+        target_resolver = main[resolver_start:resolver_end]
+        self.assertIn(
+            "wq_patch_resolved_application_container_for_identifier(bundleID, applications)",
+            target_resolver,
+        )
+        self.assertNotIn('NSString *container = target[@"container"]', target_resolver)
+
+        patch = (ROOT / "WQPatch.swift").read_text(encoding="utf-8")
+        canonical_root_start = patch.index(
+            "static func canonicalRoot(\n        _ url: URL,\n        forBundleIdentifier bundleID: String,\n        isAppGroup: Bool"
+        )
+        canonical_root_end = patch.index("\n    static func validateDirectory", canonical_root_start)
+        canonical_root = patch[canonical_root_start:canonical_root_end]
+        self.assertIn("let applicationMarker =", canonical_root)
+        self.assertIn("let appGroupMarker =", canonical_root)
+        self.assertIn("UUID(uuidString: components.last ?? \"\") != nil", canonical_root)
+        self.assertIn("let permitted = isAppGroup", canonical_root)
+
+    def test_apply_patch_refreshes_state_and_shows_restore_in_red(self):
+        main = (ROOT / "main.m").read_text(encoding="utf-8")
+        details_start = main.index("@implementation WQPatchDetailsViewController")
+        details_end = main.index("@implementation WQPatchOperationViewController", details_start)
+        details = main[details_start:details_end]
+        self.assertIn('if (![_status[@"state"] isEqualToString:@"not_installed"]) return NO;', details)
+        self.assertIn('- (BOOL)canRestorePatch', details)
+        restore_state_start = main.index("static BOOL wq_patch_status_can_restore(")
+        restore_state_end = main.index("\n}", restore_state_start)
+        restore_state = main[restore_state_start:restore_state_end]
+        self.assertIn('status[@"canRestore"]', restore_state)
+        self.assertIn('![status[@"state"] isEqualToString:@"failed"]', restore_state)
+        self.assertIn("return wq_patch_status_can_restore(_status);", details)
+        self.assertGreaterEqual(details.count('[self canRestorePatch]'), 4)
+        installed_context_start = main.rindex("- (void)showPatchDetailsAtPath:")
+        installed_context_end = main.index("- (void)askBundleAndPasswordFor:", installed_context_start)
+        installed_context = main[installed_context_start:installed_context_end]
+        self.assertIn("wq_patch_status_can_restore(stateInfo)", installed_context)
+        self.assertIn("cell.textLabel.textColor = UIColor.systemRedColor", details)
+        self.assertIn("cell.imageView.tintColor = UIColor.systemRedColor", details)
+        operation_start = main.rindex("- (void)performPatchOperationAtPath:")
+        operation = main[operation_start:]
+        self.assertLess(
+            operation.index("applyPatchWithPath:path"),
+            operation.index("[details reloadStatus]"),
+        )
+        self.assertIn("[details reloadStatus]", operation)
+        self.assertIn("NSString *detail = ok", operation)
+        self.assertIn("WQPatchManager applyPatchWithPath:path", operation)
 
     def test_patch_import_uses_conditional_unlock_and_done_after_reload(self):
         main = (ROOT / "main.m").read_text(encoding="utf-8")
@@ -315,7 +677,7 @@ class DeclaredTypeTests(unittest.TestCase):
         self.assertIn("adoptLegacy3105Transaction", patch)
         self.assertIn("appGroupMarker", patch)
         self.assertIn('target[@"classification"] isEqualToString:@"conflict"', main)
-        self.assertIn('_status[@"canRestore"]', main)
+        self.assertIn("wq_patch_status_can_restore(_status)", main)
         self.assertIn("allowChangedTargets:allowChangedTargets", main)
         self.assertIn("allowChangedTargets: allowChangedTargets", patch)
         self.assertIn("restorePatchWithPath:containers:password:previewToken:allowChangedTargets:error:", patch)

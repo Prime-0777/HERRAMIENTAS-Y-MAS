@@ -3,7 +3,7 @@
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-main = (ROOT / "main.m").read_text()
+main = (ROOT / "main.m").read_text(encoding="utf-8")
 sharing = (ROOT / "WQSharing.m").read_text()
 ui = (ROOT / "WQUI.m").read_text()
 header = (ROOT / "WQSharing.h").read_text()
@@ -89,10 +89,21 @@ require(main, "BOOL ownBack = left.count == 1 && left.firstObject.tag == kWQBack
         "iOS 15: Home is added next to an editor's own Back button")
 hotdog = (ROOT / "WQHotdog.m").read_text()
 launch_services = (ROOT / "WQLaunchServices.m").read_text()
-# The update banner names a version: with one known, the check runs again
-# after minutes, not half a day, and never from a cached answer.
-require(main, "NSTimeInterval interval = knownNewer ? 5 * 60 : 12 * 3600;", "a shown update banner is refreshed soon")
-require(main, "config.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;", "the update check bypasses caches")
+# The special WQ Files build must not check the upstream release feed, show
+# its update banner, or offer its install flow from either Home design.
+for obsolete_update_path in (
+    "source.json",
+    "wq_check_for_update",
+    "wq_open_update",
+    "checkForUpdate",
+    "showUpdateBanner",
+    "_updateBanner",
+    "_availableVersion",
+    "WQUpdateAvailable",
+    "WQUpdateCheckedAt",
+    "WQ Files %@ is available",
+):
+    forbid(main, obsolete_update_path, "upstream update check or Home notice")
 # hotd0g: a lost or silent service ends the connection instead of costing a
 # timeout per folder, and a stale connection cannot clear the current one.
 require(hotdog, "id<WQHDVoiceShortcuts> proxy = [connection remoteObjectProxyWithErrorHandler:", "each resolve has its own error handler")
