@@ -12820,7 +12820,6 @@ static char kWQPatchUnlockActionKey;
     ]];
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
-                      primaryAction:nil
                                menu:addMenu];
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
         initWithImage:[UIImage systemImageNamed:@"gearshape"]
