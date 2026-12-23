@@ -7320,6 +7320,34 @@ enum SecurePatchFileSystem {
               WQPatchCodec.digest(contents) == expectedDigest else {
             return false
         }
+
+        func sourceStillMatches() -> Bool {
+            var descriptorInfo = stat()
+            guard fstat(sourceFD, &descriptorInfo) == 0,
+                  descriptorInfo.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+                  descriptorInfo.st_dev == opened.st_dev,
+                  descriptorInfo.st_ino == opened.st_ino,
+                  descriptorInfo.st_size == opened.st_size,
+                  descriptorInfo.st_mtimespec.tv_sec == opened.st_mtimespec.tv_sec,
+                  descriptorInfo.st_mtimespec.tv_nsec == opened.st_mtimespec.tv_nsec,
+                  descriptorInfo.st_ctimespec.tv_sec == opened.st_ctimespec.tv_sec,
+                  descriptorInfo.st_ctimespec.tv_nsec == opened.st_ctimespec.tv_nsec,
+                  UInt16(descriptorInfo.st_mode & 0o7777) == expectedMode else {
+                return false
+            }
+            do {
+                guard let namedSnapshot = try readAt(parent: parent, leaf: quarantine),
+                      namedSnapshot.identity == identity,
+                      namedSnapshot.mode == expectedMode,
+                      WQPatchCodec.digest(namedSnapshot.data) == expectedDigest else {
+                    return false
+                }
+                return true
+            } catch {
+                return false
+            }
+        }
+
         var beforeClone = stat()
         guard fstat(sourceFD, &beforeClone) == 0,
               beforeClone.st_dev == opened.st_dev,
@@ -7335,15 +7363,83 @@ enum SecurePatchFileSystem {
 #if WQPATCH_TESTING
         WQPatchTransaction.testBeforeRestoreQuarantineClone?(parent, quarantine, leaf)
 #endif
-        guard fclonefileat(sourceFD, parent, leaf, UInt32(CLONE_ACL)) == 0 else { return false }
+        traceAtomicReplace(
+            "QUARANTINE CLONE SOURCE REVALIDATION START: quarantine=\(quarantine) leaf=\(leaf)"
+        )
+        guard sourceStillMatches() else {
+            traceAtomicReplace(
+                "QUARANTINE CLONE SOURCE REVALIDATION FAILED: quarantine=\(quarantine) leaf=\(leaf)"
+            )
+            return false
+        }
+
+        let staging = ".wqpatch-replace-\(UUID().uuidString)"
+        traceAtomicReplace(
+            "QUARANTINE CLONE STAGE START: source=\(quarantine) staging=\(staging)"
+        )
+        guard fclonefileat(sourceFD, parent, staging, UInt32(CLONE_ACL)) == 0 else {
+            traceAtomicReplace(
+                "QUARANTINE CLONE STAGE FAILED: source=\(quarantine) staging=\(staging)"
+            )
+            return false
+        }
+
+        func discardStagingIfSourceRetainsItsContents(_ staged: FileSnapshot) {
+            let stagedDigest = WQPatchCodec.digest(staged.data)
+            let stagedIsAuthenticated = staged.mode == expectedMode && stagedDigest == expectedDigest
+            let sourceRetainsStagedContents: Bool
+            if let retained = try? readAt(parent: parent, leaf: quarantine) {
+                sourceRetainsStagedContents = retained.data == staged.data && retained.mode == staged.mode
+            } else {
+                sourceRetainsStagedContents = false
+            }
+            guard stagedIsAuthenticated || sourceRetainsStagedContents else { return }
+            _ = unlinkVerified(
+                parent: parent,
+                name: staging,
+                identity: staged.identity,
+                expectedDigest: stagedDigest,
+                expectedMode: staged.mode
+            )
+        }
+
+        let staged: FileSnapshot
+        do {
+            guard let snapshot = try readAt(parent: parent, leaf: staging) else {
+                return false
+            }
+            staged = snapshot
+        } catch {
+            return false
+        }
+        guard staged.mode == expectedMode,
+              WQPatchCodec.digest(staged.data) == expectedDigest,
+              sourceStillMatches() else {
+            traceAtomicReplace(
+                "QUARANTINE CLONE STAGE VALIDATION FAILED: source=\(quarantine) staging=\(staging)"
+            )
+            discardStagingIfSourceRetainsItsContents(staged)
+            return false
+        }
+
+        let installError = renameExclusively(
+            fromParent: parent,
+            from: staging,
+            toParent: parent,
+            to: leaf
+        )
+        traceAtomicReplace(
+            "QUARANTINE CLONE STAGE INSTALL: staging=\(staging) leaf=\(leaf) errno=\(installError)"
+        )
+        guard installError == 0 else {
+            discardStagingIfSourceRetainsItsContents(staged)
+            return false
+        }
         do {
             guard let restored = try readAt(parent: parent, leaf: leaf),
                   restored.mode == expectedMode,
                   WQPatchCodec.digest(restored.data) == expectedDigest,
-                  let retained = try readAt(parent: parent, leaf: quarantine),
-                  retained.identity == identity,
-                  retained.mode == expectedMode,
-                  WQPatchCodec.digest(retained.data) == expectedDigest else {
+                  sourceStillMatches() else {
                 return false
             }
         } catch {
