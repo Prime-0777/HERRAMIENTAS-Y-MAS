@@ -79,16 +79,10 @@ jobs:
           grep -Fq 'WQWallpaperLabManager.swift' build.sh
           grep -Fq 'exploit/wallpaper_zip.c' build.sh
 
-      - name: Run Python tests
-        run: python -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Check committed diff whitespace
+        run: git diff --check HEAD^ HEAD
 
-      - name: Run browser UI regressions
-        run: python tests/browser_ui_regressions.py
-
-      - name: Run Apple regression suites
-        run: bash tests/run_all_tests.sh
-
-      - name: Compile and run strict WQPatch Swift tests
+      - name: Compile strict WQPatch Swift tests
         shell: bash
         run: |
           set -euo pipefail
@@ -96,7 +90,30 @@ jobs:
           xcrun --sdk macosx swiftc -D WQPATCH_TESTING -swift-version 5 -warnings-as-errors \
             WQPatch.swift tests/WQPatchTests.swift -framework CryptoKit -framework Security \
             -o .work/build/WQPatchTests
-          .work/build/WQPatchTests
+
+      - name: Run focused Restore race regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          for test_name in \
+            testFinalReplaceSubstitutionPreservesExternalContent \
+            testRestoreRechecksTargetsBeforeReplacement
+          do
+            echo "== $test_name =="
+            env WQPATCH_TEST_FILTER="$test_name" .work/build/WQPatchTests
+          done
+
+      - name: Run full WQPatch Swift suite
+        run: .work/build/WQPatchTests
+
+      - name: Run Apple regression suites
+        run: bash tests/run_all_tests.sh
+
+      - name: Run Python tests
+        run: python -m unittest discover -s tests -p 'test_*.py' -v
+
+      - name: Run browser UI regressions
+        run: python tests/browser_ui_regressions.py
 
       - name: Compile wallpaper ZIP dependency
         run: xcrun --sdk macosx clang -Wall -Wextra -Werror -I. -c exploit/wallpaper_zip.c -o .work/build/wallpaper_zip.o

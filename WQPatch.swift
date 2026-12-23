@@ -3162,6 +3162,8 @@ enum WQPatchTransaction {
             }
         } catch {
             let operationError = error
+            let lastPersistedRecoveryStatus = journal.status
+            let lastPersistedRecoveryDirectory = journal.recoveryDirectoryName
             if operationError is DirectoryRemovalFailure {
                 restoreTrace("RESTORE ROLLBACK AFTER DIRECTORY REMOVAL FAILURE")
             } else {
@@ -3206,10 +3208,11 @@ enum WQPatchTransaction {
 #if WQPATCH_TESTING
                 restoreTrace("LAST RESTORE STEP COMPLETED BEFORE SECONDARY FAILURE: \(lastCompletedRestoreStep)")
 #endif
-                if let patchError = operationError as? WQPatchError,
-                   case .stalePreview = patchError {
-                    throw WQPatchError.stalePreview
-                }
+                restoreTrace(
+                    "RESTORE ROLLBACK FAILED: last persisted recovery state " +
+                        "status=\(lastPersistedRecoveryStatus) " +
+                        "recoveryDirectory=\(lastPersistedRecoveryDirectory ?? "nil")"
+                )
                 throw WQPatchError.recoveryRequired
             }
             if operationError is DirectoryRemovalFailure {

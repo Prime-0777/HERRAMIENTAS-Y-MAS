@@ -248,6 +248,13 @@ private struct LegacyProject: Codable {
 @main
 private enum WQPatchTests {
     private static let bundleID = "com.example.patchtests"
+    private static let testFilter: Set<String> = {
+        guard let value = ProcessInfo.processInfo.environment["WQPATCH_TEST_FILTER"] else {
+            return []
+        }
+        return Set(value.split(separator: ",").map { String($0) })
+    }()
+    private static var completedTestNames: Set<String> = []
     private static let testIntegrityKey = Data(SHA256.hash(
         data: Data("WQPatch runtime test integrity key v1".utf8)
     ))
@@ -467,13 +474,21 @@ private enum WQPatchTests {
         try runTest("testApplyFailureRollsBack", testApplyFailureRollsBack)
         try runTest("testInterruptedApplyRecoversAfterRestart", testInterruptedApplyRecoversAfterRestart)
         try runTest("testRestoreFailurePreservesBackups", testRestoreFailurePreservesBackups)
+        let unmatchedTests = testFilter.subtracting(completedTestNames)
+        guard unmatchedTests.isEmpty else {
+            throw TestFailure.assertion(
+                "WQPATCH_TEST_FILTER did not match registered tests: \(unmatchedTests.sorted().joined(separator: ", "))"
+            )
+        }
         print("WQPatch runtime tests: PASS")
     }
 
     private static func runTest(_ name: String, _ test: () throws -> Void) throws {
+        guard testFilter.isEmpty || testFilter.contains(name) else { return }
         FileHandle.standardError.write(Data("TEST START: \(name)\n".utf8))
         do {
             try test()
+            completedTestNames.insert(name)
             FileHandle.standardError.write(Data("TEST PASS: \(name)\n".utf8))
         } catch {
             FileHandle.standardError.write(
@@ -3976,8 +3991,9 @@ private enum WQPatchTests {
             let project = makeProject(name: "Restore Replace Race", rules: [
                 makeRule(path: "Documents/file.bin", replacement: Data("patched".utf8))
             ])
-            _ = try WQPatchTransaction.apply(project: project, containerRoot: root, backupRoot: backups)
-            try Data("user-edited".utf8).write(to: target, options: .atomic)
+            let receipt = try WQPatchTransaction.apply(project: project, containerRoot: root, backupRoot: backups)
+            let confirmedContents = Data("user-edited".utf8)
+            try confirmedContents.write(to: target, options: .atomic)
             let previewToken = try restorePreviewToken(
                 project: project,
                 root: root,
@@ -3997,12 +4013,29 @@ private enum WQPatchTests {
                 )
                 throw TestFailure.assertion("Restore rechecks the confirmed state before each replacement")
             } catch let error as WQPatchError {
-                guard case .stalePreview = error else {
-                    throw TestFailure.assertion("a replacement race reports a stale Restore preview")
+                guard case .recoveryRequired = error else {
+                    throw TestFailure.assertion("an incomplete replacement-race rollback requires recovery")
                 }
             }
             try check(try Data(contentsOf: target) == newerContents,
                       "the content written after confirmation is not overwritten")
+            let journal = try PropertyListDecoder().decode(
+                TestJournal.self,
+                from: Data(contentsOf: receipt.journalURL)
+            )
+            guard journal.status == .restoring,
+                  let recoveryDirectoryName = journal.recoveryDirectoryName,
+                  let recoveryFile = journal.records.first?.recoveryFile else {
+                throw TestFailure.assertion("an incomplete rollback retains its restoring journal and snapshot")
+            }
+            let recoveryDirectory = receipt.journalURL.deletingLastPathComponent()
+                .appendingPathComponent(recoveryDirectoryName, isDirectory: true)
+            let recoverySnapshot = try Data(contentsOf: recoveryDirectory.appendingPathComponent(recoveryFile))
+            try check(
+                FileManager.default.fileExists(atPath: recoveryDirectory.path)
+                    && recoverySnapshot == confirmedContents,
+                "recovery data preserve the state authenticated when Restore began"
+            )
         }
     }
 
@@ -4091,7 +4124,7 @@ private enum WQPatchTests {
             let project = makeProject(name: "Final Replace Race", rules: [
                 makeRule(path: "Documents/file.bin", replacement: Data("patched".utf8))
             ])
-            _ = try WQPatchTransaction.apply(project: project, containerRoot: root, backupRoot: backups)
+            let receipt = try WQPatchTransaction.apply(project: project, containerRoot: root, backupRoot: backups)
             let previewToken = try restorePreviewToken(
                 project: project,
                 root: root,
@@ -4124,12 +4157,9 @@ private enum WQPatchTests {
                     "substituting the destination in the final window must not be overwritten"
                 )
             } catch let error as WQPatchError {
-                switch error {
-                case .targetModified, .recoveryRequired:
-                    break
-                default:
+                guard case .recoveryRequired = error else {
                     throw TestFailure.assertion(
-                        "final-window substitution reports targetModified or recoveryRequired"
+                        "a final-window substitution with incomplete rollback requires recovery"
                     )
                 }
             }
@@ -4137,6 +4167,86 @@ private enum WQPatchTests {
             try check(
                 try Data(contentsOf: target) == external,
                 "content substituted in the final replace window is preserved"
+            )
+            let journal = try PropertyListDecoder().decode(
+                TestJournal.self,
+                from: Data(contentsOf: receipt.journalURL)
+            )
+            guard journal.status == .restoring,
+                  let recoveryDirectoryName = journal.recoveryDirectoryName,
+                  let recoveryFile = journal.records.first?.recoveryFile else {
+                throw TestFailure.assertion("final-window substitution retains its recovery journal")
+            }
+            let recoveryDirectory = receipt.journalURL.deletingLastPathComponent()
+                .appendingPathComponent(recoveryDirectoryName, isDirectory: true)
+            let recoverySnapshot = try Data(contentsOf: recoveryDirectory.appendingPathComponent(recoveryFile))
+            try check(
+                FileManager.default.fileExists(atPath: recoveryDirectory.path)
+                    && recoverySnapshot == Data("patched".utf8),
+                "final-window substitution leaves the authenticated pre-Restore snapshot available"
+            )
+            guard let backupName = journal.records.first?.originalBackup else {
+                throw TestFailure.assertion("the original backup remains referenced by the recovery journal")
+            }
+            let backupURL = receipt.journalURL.deletingLastPathComponent().appendingPathComponent(backupName)
+            try check(
+                try Data(contentsOf: backupURL) == Data("original".utf8),
+                "the original backup remains intact while recovery is pending"
+            )
+
+            let preservedExternal = directory.appendingPathComponent("preserved-external.bin")
+            try FileManager.default.moveItem(at: target, to: preservedExternal)
+            let recoveryToken = try restorePreviewToken(
+                project: project,
+                root: root,
+                backups: backups,
+                allowChangedTargets: false
+            )
+            do {
+                try WQPatchTransaction.restore(
+                    projectID: project.id,
+                    containerRoot: root,
+                    backupRoot: backups,
+                    previewToken: recoveryToken
+                )
+                throw TestFailure.assertion("recovery requires a fresh preview after restoring the snapshot")
+            } catch WQPatchError.stalePreview {
+            }
+            let recoveredTargetContents = try Data(contentsOf: target)
+            let preservedExternalContentsAfterRecovery = try Data(contentsOf: preservedExternal)
+            try check(
+                preservedExternalContentsAfterRecovery == external
+                    && recoveredTargetContents == Data("patched".utf8),
+                "recovery preserves moved external bytes and reinstates the authenticated pre-Restore file"
+            )
+            let recoveredJournal = try PropertyListDecoder().decode(
+                TestJournal.self,
+                from: Data(contentsOf: receipt.journalURL)
+            )
+            try check(
+                recoveredJournal.status == .applied
+                    && recoveredJournal.recoveryDirectoryName == nil
+                    && !FileManager.default.fileExists(atPath: recoveryDirectory.path),
+                "successful recovery returns the journal to applied and removes its recovery snapshot"
+            )
+            let retryToken = try restorePreviewToken(
+                project: project,
+                root: root,
+                backups: backups,
+                allowChangedTargets: false
+            )
+            try WQPatchTransaction.restore(
+                projectID: project.id,
+                containerRoot: root,
+                backupRoot: backups,
+                previewToken: retryToken
+            )
+            let restoredTarget = try Data(contentsOf: target)
+            let preservedExternalContents = try Data(contentsOf: preservedExternal)
+            try check(
+                restoredTarget == Data("original".utf8)
+                    && preservedExternalContents == external,
+                "a fresh Restore succeeds without discarding the external file"
             )
         }
         // Remove path: a patch-created file is substituted just before the
