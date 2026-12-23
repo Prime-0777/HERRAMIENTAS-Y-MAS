@@ -3242,6 +3242,8 @@ static BOOL wq_patch_container_root_matches_target(NSString *path,
                                                   BOOL *isAppGroup);
 static NSString *wq_patch_canonical_container_path(NSString *path);
 static NSString *wq_patch_structural_container_for_path(NSString *path, BOOL isDirectory);
+static NSDictionary<NSString *, id> *wq_patch_container_access_report(NSString *path, BOOL probeWrite);
+static NSString *wq_patch_access_state_label(NSString *state);
 
 @interface WQPatchCreateViewController : UITableViewController <UITextFieldDelegate>
 - (instancetype)initWithBundleIDs:(NSArray<NSString *> *)bundleIDs
@@ -10265,7 +10267,7 @@ static BOOL wq_patch_container_path_has_root_shape(NSString *path, NSString *roo
             isEqualToArray:rootComponents]) {
         return NO;
     }
-    return [NSUUID UUIDFromString:pathComponents.lastObject] != nil;
+    return [[NSUUID alloc] initWithUUIDString:pathComponents.lastObject] != nil;
 }
 
 static BOOL wq_patch_container_path_has_supported_shape(NSString *path, BOOL *isAppGroup)
@@ -13586,7 +13588,7 @@ static char kWQPatchUnlockActionKey;
     trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath
 {
     NSArray<NSString *> *visible = [self visiblePaths];
-    if (_isLoading || indexPath.row >= visible.count) return nil;
+    if (_isLoading || indexPath.row < 0 || (NSUInteger)indexPath.row >= visible.count) return nil;
     NSString *path = visible[indexPath.row];
     NSString *extension = path.pathExtension.lowercaseString;
     if (![extension isEqualToString:@"3105"] && ![extension isEqualToString:@"3105pass"]) {
